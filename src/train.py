@@ -30,17 +30,17 @@ def load_jsonl(path: str, limit: int) -> List[Dict]:
 
 
 def format_graph_anchor(sample: Dict, anchor_max_hops: int = 8) -> str:
-    """周期的離散アンカー（最大 anchor_max_hops 区間、d<=8は全ホップ1-hop、d=16は2-hop毎リセット）"""
+    """深度インデックス付き周期的離散アンカー（プロンプトの[DEPTH:d]と現在ホップ数を厳密同期）"""
     path = sample.get("path_nodes", [])
     ans = f"Answer: {sample['answer']}"
     if len(path) < 2:
         return ans
     depth = len(path) - 1
     stride = max(1, (depth + anchor_max_hops - 1) // anchor_max_hops)
-    anchors = [path[i] for i in range(0, depth, stride)]
-    if anchors[-1] != path[-1]:
-        anchors.append(path[-1])
-    return "->".join(anchors) + "\n" + ans
+    anchors = [f"{i}:{path[i]}" for i in range(stride, depth + 1, stride)]
+    if not anchors or not anchors[-1].startswith(f"{depth}:"):
+        anchors.append(f"{depth}:{path[-1]}")
+    return " ".join(anchors) + "\n" + ans
 
 
 def format_target(
