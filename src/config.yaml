@@ -1,0 +1,32 @@
+# Phase 1 実験設定（エージェント編集可能）
+model:
+  base_model: "Qwen/Qwen2.5-0.5B"
+  dtype: "bfloat16"
+
+latent:
+  mode: "coconut"           # "text_cot" or "coconut"
+  num_latent_steps: 4       # 1サンプルあたりの潜在推論ステップ数 K
+  norm_type: "none"         # "none" | "rmsnorm" | "layernorm"
+  residual_alpha: 1.0       # e_{t+1} = alpha * h_t + (1 - alpha) * e_t
+  use_vq_bottleneck: false  # 一定ステップごとの軽量VQリセット
+  vq_interval: 4
+  vq_codebook_size: 256
+  use_thought_mlp: false    # 潜在空間用の軽量射影MLP
+
+training:
+  seed: 42
+  max_minutes: 12.0         # RTX 5080での1実験上限時間（分）
+  epochs: 2
+  batch_size: 4
+  grad_accum_steps: 4
+  lr: 5.0e-5
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  curriculum_stages: 2      # 言語CoTから潜在トークンへ段階的に置換するステージ数
+  variance_reg_weight: 0.0  # Representation Collapse防止用の分散正則化重み
+  log_interval: 20
+
+data:
+  train_spatial: "data/train_spatial.jsonl"
+  train_graph: "data/train_graph.jsonl"
+  max_train_samples_per_task: 1000

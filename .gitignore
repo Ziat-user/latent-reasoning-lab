@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Heavy artifacts (sync via Google Drive / rclone)
+data/*.jsonl
+eval/test_sets/*.jsonl
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.bin
+wandb/
+logs/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
