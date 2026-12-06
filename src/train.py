@@ -165,6 +165,7 @@ def main():
                     target_ids,
                     prompt_mask=prompt_mask,
                     target_mask=target_mask,
+                    batch_samples=batch_samples,
                 )
                 loss = res["loss"]
 

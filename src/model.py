@@ -118,6 +118,99 @@ class CoconutLatentWrapper(nn.Module):
             else None
         )
 
+        self.use_aux_state_loss = bool(cfg["training"].get("use_aux_state_loss", False))
+        if self.use_aux_state_loss:
+            self.aux_norm = RMSNorm(hidden_size)
+            self.spatial_wp_head = nn.Linear(hidden_size, 2)
+            self.graph_node_head = nn.Linear(hidden_size, 64)
+        else:
+            self.aux_norm = None
+            self.spatial_wp_head = None
+            self.graph_node_head = None
+
+    def _compute_aux_state_loss(
+        self, stacked_latents: torch.Tensor, batch_samples: Optional[List[Dict]]
+    ) -> torch.Tensor:
+        """中間状態予測補助ロス（Task A: ウェイポイント回帰＋障害物回避、Task B: 中間ノード予測）"""
+        device = stacked_latents.device
+        zero = torch.tensor(0.0, device=device, dtype=torch.float32)
+        if not self.use_aux_state_loss or not batch_samples:
+            return zero
+
+        B, K, _ = stacked_latents.shape
+        normed = self.aux_norm(stacked_latents.float())  # [B, K, D]
+
+        tcfg = self.cfg["training"]
+        mse_w = float(tcfg.get("aux_spatial_mse_weight", 10.0))
+        col_w = float(tcfg.get("aux_spatial_col_weight", 20.0))
+        graph_w = float(tcfg.get("aux_graph_weight", 0.3))
+
+        spatial_losses: List[torch.Tensor] = []
+        graph_losses: List[torch.Tensor] = []
+
+        wp_indices = [min(K - 1, max(0, int(round((i + 1) * K / 4.0)) - 1)) for i in range(4)]
+
+        for b, sample in enumerate(batch_samples):
+            task = sample.get("task")
+            if task == "spatial" and "target_waypoints" in sample:
+                h_wps = normed[b, wp_indices, :]  # [4, D]
+                pred_wps = torch.sigmoid(self.spatial_wp_head(h_wps))  # [4, 2]
+                gt_wps = torch.tensor(sample["target_waypoints"], device=device, dtype=torch.float32)
+                wp_mse = F.mse_loss(pred_wps, gt_wps)
+
+                start_pt = torch.tensor(sample["start"], device=device, dtype=torch.float32).unsqueeze(0)
+                goal_pt = torch.tensor(sample["goal"], device=device, dtype=torch.float32).unsqueeze(0)
+                chain = torch.cat([start_pt, pred_wps, goal_pt], dim=0)  # [6, 2]
+                p1 = chain[:-1]  # [5, 2]
+                p2 = chain[1:]   # [5, 2]
+                d_seg = p2 - p1
+                seg_len_sq = (d_seg * d_seg).sum(dim=-1, keepdim=True) + 1e-8  # [5, 1]
+
+                obs = sample.get("obstacles", [])
+                if obs:
+                    centers = torch.tensor(
+                        [[o["x"], o["y"]] for o in obs], device=device, dtype=torch.float32
+                    )  # [M, 2]
+                    radii = torch.tensor(
+                        [o["r"] for o in obs], device=device, dtype=torch.float32
+                    )  # [M]
+                    # [5, M, 2]
+                    diff_c = centers.unsqueeze(0) - p1.unsqueeze(1)
+                    t = (diff_c * d_seg.unsqueeze(1)).sum(dim=-1) / seg_len_sq  # [5, M]
+                    t = torch.clamp(t, 0.0, 1.0)
+                    proj = p1.unsqueeze(1) + t.unsqueeze(-1) * d_seg.unsqueeze(1)  # [5, M, 2]
+                    dists = torch.sqrt(((proj - centers.unsqueeze(0)) ** 2).sum(dim=-1) + 1e-8)
+                    penetration = F.relu(radii.unsqueeze(0) + 0.03 - dists)
+                    col_loss = (penetration ** 2).mean()
+                else:
+                    col_loss = zero
+
+                spatial_losses.append(mse_w * wp_mse + col_w * col_loss)
+
+            elif task == "graph" and "path_nodes" in sample:
+                path_nodes = sample["path_nodes"]
+                depth = len(path_nodes) - 1
+                if depth <= 0:
+                    continue
+                node_ids = [int(n[1:]) for n in path_nodes]
+                targets = []
+                for k in range(K):
+                    if depth <= K:
+                        idx = min(k + 1, depth)
+                    else:
+                        idx = min(depth, int(round((k + 1) * depth / float(K))))
+                    targets.append(node_ids[idx])
+                target_t = torch.tensor(targets, device=device, dtype=torch.long)  # [K]
+                logits = self.graph_node_head(normed[b])  # [K, 64]
+                graph_losses.append(graph_w * F.cross_entropy(logits, target_t))
+
+        total = zero
+        if spatial_losses:
+            total = total + torch.stack(spatial_losses).mean()
+        if graph_losses:
+            total = total + torch.stack(graph_losses).mean()
+        return total
+
     def _transform_latent(
         self, h_t: torch.Tensor, prev_e: torch.Tensor, step_idx: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -147,6 +240,7 @@ class CoconutLatentWrapper(nn.Module):
         num_latent_steps: Optional[int] = None,
         prompt_mask: Optional[torch.Tensor] = None,
         target_mask: Optional[torch.Tensor] = None,
+        batch_samples: Optional[List[Dict]] = None,
     ) -> Dict[str, torch.Tensor]:
         """[prompt, <bot>] -> K ステップの連続潜在推論 (KVキャッシュ利用) -> [<eot>, target]"""
         device = prompt_ids.device
@@ -221,16 +315,18 @@ class CoconutLatentWrapper(nn.Module):
             use_cache=False,
         )
 
+        stacked_latents = torch.stack(latent_states, dim=1) if len(latent_states) > 0 else None
+
         var_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         var_w = float(self.cfg["training"].get("variance_reg_weight", 0.0))
-        if var_w > 0.0 and len(latent_states) > 0:
-            stacked = torch.stack(latent_states, dim=1).float()  # [B, K, D]
+        if var_w > 0.0 and stacked_latents is not None:
+            stacked = stacked_latents.float()  # [B, K, D]
             u = F.normalize(stacked, p=2, dim=-1)
             B_cur, K_cur, D_cur = u.shape
             if B_cur > 1:
                 sim = torch.einsum("bkd,ckd->kbc", u, u)
                 eye = torch.eye(B_cur, device=device, dtype=torch.bool).unsqueeze(0)
-                off_diag = F.relu(sim.masked_fill(eye, 0.0) - 0.3)
+                off_diag = F.relu(sim.masked_fill(eye, 0.0) - 0.55)
                 inter_sample_loss = off_diag.sum() / float(K_cur * B_cur * (B_cur - 1))
             else:
                 inter_sample_loss = torch.tensor(0.0, device=device)
@@ -246,12 +342,23 @@ class CoconutLatentWrapper(nn.Module):
             floor_loss = F.relu(0.1 - dim_std).mean()
             var_loss = inter_sample_loss + 0.5 * step_div_loss + floor_loss
 
-        total_loss = final_out.loss + aux_loss + var_w * var_loss.to(final_out.loss.dtype)
+        state_loss = (
+            self._compute_aux_state_loss(stacked_latents, batch_samples)
+            if stacked_latents is not None
+            else torch.tensor(0.0, device=device, dtype=torch.float32)
+        )
+
+        total_loss = (
+            final_out.loss
+            + aux_loss
+            + var_w * var_loss.to(final_out.loss.dtype)
+            + state_loss.to(final_out.loss.dtype)
+        )
 
         return {
             "loss": total_loss,
             "lm_loss": final_out.loss.detach(),
-            "latent_states": torch.stack(latent_states, dim=1).detach() if latent_states else None,
+            "latent_states": stacked_latents.detach() if stacked_latents is not None else None,
         }
 
     @torch.no_grad()
