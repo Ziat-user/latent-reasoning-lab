@@ -78,19 +78,39 @@ class CoconutLatentWrapper(nn.Module):
         norm_type = latent_cfg.get("norm_type", "none")
         if norm_type == "rmsnorm":
             self.step_norm = RMSNorm(hidden_size)
+            self.post_norm = RMSNorm(hidden_size)
         elif norm_type == "layernorm":
             self.step_norm = nn.LayerNorm(hidden_size)
+            self.post_norm = nn.LayerNorm(hidden_size)
         else:
             self.step_norm = nn.Identity()
+            self.post_norm = nn.Identity()
 
-        if latent_cfg.get("use_thought_mlp", False):
+        self.use_thought_mlp = bool(latent_cfg.get("use_thought_mlp", False))
+        if self.use_thought_mlp:
             self.thought_mlp = nn.Sequential(
                 nn.Linear(hidden_size, hidden_size),
                 nn.SiLU(),
                 nn.Linear(hidden_size, hidden_size),
             )
+            nn.init.normal_(self.thought_mlp[2].weight, std=0.01)
+            nn.init.zeros_(self.thought_mlp[2].bias)
         else:
             self.thought_mlp = nn.Identity()
+
+        if norm_type != "none":
+            embed_rms = (
+                self.backbone.get_input_embeddings()
+                .weight.detach()
+                .float()
+                .pow(2)
+                .mean()
+                .sqrt()
+                .item()
+            )
+            self.latent_embed_scale = nn.Parameter(torch.tensor(embed_rms, dtype=torch.float32))
+        else:
+            self.latent_embed_scale = None
 
         self.vq = (
             LightweightVQ(hidden_size, int(latent_cfg.get("vq_codebook_size", 256)))
@@ -102,16 +122,23 @@ class CoconutLatentWrapper(nn.Module):
         self, h_t: torch.Tensor, prev_e: torch.Tensor, step_idx: int
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """最終層隠れ状態 h_t を次ステップの入力埋め込み e_{t+1} へ変換する"""
-        z = self.thought_mlp(h_t)
-        z = self.step_norm(z)
-        aux_loss = torch.tensor(0.0, device=h_t.device, dtype=h_t.dtype)
+        h_f = h_t.float()
+        prev_f = prev_e.float()
+
+        z = self.step_norm(h_f)
+        if self.use_thought_mlp:
+            z = self.post_norm(z + self.thought_mlp(z))
+        if self.latent_embed_scale is not None:
+            z = z * self.latent_embed_scale
+
+        aux_loss = torch.tensor(0.0, device=h_t.device, dtype=torch.float32)
 
         if self.vq is not None and (step_idx + 1) % self.vq_interval == 0:
             z, vq_loss = self.vq(z)
             aux_loss = aux_loss + vq_loss
 
-        next_e = self.residual_alpha * z + (1.0 - self.residual_alpha) * prev_e
-        return next_e, aux_loss
+        next_e = self.residual_alpha * z + (1.0 - self.residual_alpha) * prev_f
+        return next_e.to(h_t.dtype), aux_loss.to(h_t.dtype)
 
     def forward_coconut(
         self,
@@ -194,14 +221,32 @@ class CoconutLatentWrapper(nn.Module):
             use_cache=False,
         )
 
-        var_loss = torch.tensor(0.0, device=device, dtype=prefix_embeds.dtype)
-        if len(latent_states) > 0:
-            stacked = torch.stack(latent_states, dim=1)
-            std = torch.sqrt(stacked.var(dim=-1) + 1e-4)
-            var_loss = torch.relu(1.0 - std).mean()
-
+        var_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
         var_w = float(self.cfg["training"].get("variance_reg_weight", 0.0))
-        total_loss = final_out.loss + aux_loss + var_w * var_loss
+        if var_w > 0.0 and len(latent_states) > 0:
+            stacked = torch.stack(latent_states, dim=1).float()  # [B, K, D]
+            u = F.normalize(stacked, p=2, dim=-1)
+            B_cur, K_cur, D_cur = u.shape
+            if B_cur > 1:
+                sim = torch.einsum("bkd,ckd->kbc", u, u)
+                eye = torch.eye(B_cur, device=device, dtype=torch.bool).unsqueeze(0)
+                off_diag = F.relu(sim.masked_fill(eye, 0.0) - 0.3)
+                inter_sample_loss = off_diag.sum() / float(K_cur * B_cur * (B_cur - 1))
+            else:
+                inter_sample_loss = torch.tensor(0.0, device=device)
+
+            if K_cur > 1:
+                step_sim = (u[:, :-1, :] * u[:, 1:, :]).sum(dim=-1)
+                step_div_loss = F.relu(step_sim - 0.85).mean()
+            else:
+                step_div_loss = torch.tensor(0.0, device=device)
+
+            flat = stacked.reshape(-1, D_cur)
+            dim_std = torch.sqrt(flat.var(dim=0, unbiased=False) + 1e-4)
+            floor_loss = F.relu(0.1 - dim_std).mean()
+            var_loss = inter_sample_loss + 0.5 * step_div_loss + floor_loss
+
+        total_loss = final_out.loss + aux_loss + var_w * var_loss.to(final_out.loss.dtype)
 
         return {
             "loss": total_loss,

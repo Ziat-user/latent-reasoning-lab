@@ -6,12 +6,12 @@ model:
 latent:
   mode: "coconut"           # "text_cot" or "coconut"
   num_latent_steps: 4       # 1サンプルあたりの潜在推論ステップ数 K
-  norm_type: "none"         # "none" | "rmsnorm" | "layernorm"
-  residual_alpha: 1.0       # e_{t+1} = alpha * h_t + (1 - alpha) * e_t
+  norm_type: "rmsnorm"      # "none" | "rmsnorm" | "layernorm"
+  residual_alpha: 0.7       # e_{t+1} = alpha * h_t + (1 - alpha) * e_t
   use_vq_bottleneck: false  # 一定ステップごとの軽量VQリセット
   vq_interval: 4
   vq_codebook_size: 256
-  use_thought_mlp: false    # 潜在空間用の軽量射影MLP
+  use_thought_mlp: true     # 潜在空間用の軽量射影MLP
 
 training:
   seed: 42
@@ -23,7 +23,7 @@ training:
   weight_decay: 0.01
   max_grad_norm: 1.0
   curriculum_stages: 2      # 言語CoTから潜在トークンへ段階的に置換するステージ数
-  variance_reg_weight: 0.0  # Representation Collapse防止用の分散正則化重み
+  variance_reg_weight: 0.05 # Representation Collapse防止用の分散正則化重み
   log_interval: 20
 
 data:
