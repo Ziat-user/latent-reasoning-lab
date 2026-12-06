@@ -385,7 +385,7 @@ class CoconutLatentWrapper(nn.Module):
             dim_var = flat.var(dim=0, unbiased=False)
             dim_std = torch.sqrt(dim_var + 1e-4)
             floor_loss = F.relu(0.1 - dim_std).mean()
-            ceil_loss = 0.05 * F.relu(dim_var - 12.0).mean()
+            ceil_loss = 0.5 * F.relu(dim_var - 10.0).mean()
             var_loss = inter_sample_loss + 0.5 * step_div_loss + floor_loss + ceil_loss
 
         state_loss = (
