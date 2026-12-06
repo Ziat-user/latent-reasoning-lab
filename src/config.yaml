@@ -16,9 +16,9 @@ latent:
 training:
   seed: 42
   max_minutes: 12.0         # RTX 5080での1実験上限時間（分）
-  epochs: 2
-  batch_size: 4
-  grad_accum_steps: 4
+  epochs: 3
+  batch_size: 8
+  grad_accum_steps: 2
   lr: 5.0e-5
   weight_decay: 0.01
   max_grad_norm: 1.0
@@ -29,4 +29,4 @@ training:
 data:
   train_spatial: "data/train_spatial.jsonl"
   train_graph: "data/train_graph.jsonl"
-  max_train_samples_per_task: 1000
+  max_train_samples_per_task: 2000

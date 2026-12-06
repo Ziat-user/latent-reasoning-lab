@@ -63,7 +63,7 @@ class CoconutLatentWrapper(nn.Module):
 
         self.backbone = AutoModelForCausalLM.from_pretrained(
             model_name,
-            torch_dtype=dtype,
+            dtype=dtype,
             trust_remote_code=True,
         )
         self.backbone.resize_token_embeddings(len(self.tokenizer))
@@ -118,48 +118,83 @@ class CoconutLatentWrapper(nn.Module):
         prompt_ids: torch.Tensor,
         target_ids: torch.Tensor,
         num_latent_steps: Optional[int] = None,
+        prompt_mask: Optional[torch.Tensor] = None,
+        target_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        """[prompt, <bot>] -> K ステップの連続潜在推論 -> [<eot>, target]"""
+        """[prompt, <bot>] -> K ステップの連続潜在推論 (KVキャッシュ利用) -> [<eot>, target]"""
         device = prompt_ids.device
         bsz = prompt_ids.shape[0]
         K = self.num_latent_steps if num_latent_steps is None else num_latent_steps
 
+        if prompt_mask is None:
+            prompt_mask = torch.ones_like(prompt_ids, dtype=torch.long)
+        if target_mask is None:
+            target_mask = torch.ones_like(target_ids, dtype=torch.long)
+
         embed_layer = self.backbone.get_input_embeddings()
         bot_tok = torch.full((bsz, 1), self.bot_id, dtype=torch.long, device=device)
         eot_tok = torch.full((bsz, 1), self.eot_id, dtype=torch.long, device=device)
+        ones_col = torch.ones((bsz, 1), dtype=torch.long, device=device)
 
         prefix_ids = torch.cat([prompt_ids, bot_tok], dim=1)
-        inputs_embeds = embed_layer(prefix_ids)
+        prefix_embeds = embed_layer(prefix_ids)
+        cur_mask = torch.cat([prompt_mask, ones_col], dim=1)
 
-        aux_loss = torch.tensor(0.0, device=device, dtype=inputs_embeds.dtype)
+        aux_loss = torch.tensor(0.0, device=device, dtype=prefix_embeds.dtype)
         latent_states: List[torch.Tensor] = []
 
-        prev_e = inputs_embeds[:, -1:, :]
+        out = self.backbone.model(
+            inputs_embeds=prefix_embeds,
+            attention_mask=cur_mask,
+            use_cache=True,
+        )
+        cache = out.past_key_values
+        h_t = out.last_hidden_state[:, -1:, :]
+        prev_e = prefix_embeds[:, -1:, :]
+
+        next_e: Optional[torch.Tensor] = None
         for step in range(K):
-            out = self.backbone(
-                inputs_embeds=inputs_embeds,
-                output_hidden_states=True,
-                use_cache=False,
-            )
-            h_t = out.hidden_states[-1][:, -1:, :]
             latent_states.append(h_t.squeeze(1))
             next_e, step_aux = self._transform_latent(h_t, prev_e, step)
             aux_loss = aux_loss + step_aux
-            inputs_embeds = torch.cat([inputs_embeds, next_e], dim=1)
             prev_e = next_e
+
+            if step < K - 1:
+                cur_mask = torch.cat([cur_mask, ones_col], dim=1)
+                out = self.backbone.model(
+                    inputs_embeds=next_e,
+                    attention_mask=cur_mask,
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = out.past_key_values
+                h_t = out.last_hidden_state[:, -1:, :]
 
         suffix_ids = torch.cat([eot_tok, target_ids], dim=1)
         suffix_embeds = embed_layer(suffix_ids)
-        full_embeds = torch.cat([inputs_embeds, suffix_embeds], dim=1)
 
-        prefix_len = inputs_embeds.shape[1]
-        ignore = torch.full((bsz, prefix_len), -100, dtype=torch.long, device=device)
-        labels = torch.cat([ignore, suffix_ids], dim=1)
-        labels[:, prefix_len] = -100
+        target_labels = target_ids.masked_fill(target_mask == 0, -100)
+        ignore_one = torch.full((bsz, 1), -100, dtype=torch.long, device=device)
 
-        final_out = self.backbone(inputs_embeds=full_embeds, labels=labels, use_cache=False)
+        if next_e is not None:
+            tail_embeds = torch.cat([next_e, suffix_embeds], dim=1)
+            tail_mask = torch.cat([ones_col, ones_col, target_mask], dim=1)
+            tail_labels = torch.cat([ignore_one, ignore_one, target_labels], dim=1)
+        else:
+            tail_embeds = suffix_embeds
+            tail_mask = torch.cat([ones_col, target_mask], dim=1)
+            tail_labels = torch.cat([ignore_one, target_labels], dim=1)
 
-        var_loss = torch.tensor(0.0, device=device, dtype=inputs_embeds.dtype)
+        full_mask = torch.cat([cur_mask, tail_mask], dim=1)
+        final_out = self.backbone(
+            inputs_embeds=tail_embeds,
+            attention_mask=full_mask,
+            past_key_values=cache,
+            labels=tail_labels,
+            use_cache=False,
+        )
+
+        var_loss = torch.tensor(0.0, device=device, dtype=prefix_embeds.dtype)
         if len(latent_states) > 0:
             stacked = torch.stack(latent_states, dim=1)
             std = torch.sqrt(stacked.var(dim=-1) + 1e-4)
@@ -181,7 +216,7 @@ class CoconutLatentWrapper(nn.Module):
         max_new_tokens: int = 64,
         num_latent_steps: Optional[int] = None,
     ) -> Tuple[str, List[List[float]]]:
-        """推論実行＋各潜在ステップの隠れ状態ベクトル (h_t) を返す"""
+        """推論実行＋各潜在ステップの隠れ状態ベクトル (h_t) を返す (KVキャッシュ利用)"""
         self.eval()
         device = next(self.parameters()).device
         K = self.num_latent_steps if num_latent_steps is None else num_latent_steps
@@ -202,30 +237,42 @@ class CoconutLatentWrapper(nn.Module):
         bot_tok = torch.tensor([[self.bot_id]], dtype=torch.long, device=device)
         eot_tok = torch.tensor([[self.eot_id]], dtype=torch.long, device=device)
 
-        inputs_embeds = embed_layer(torch.cat([prompt_ids, bot_tok], dim=1))
-        prev_e = inputs_embeds[:, -1:, :]
+        prefix_embeds = embed_layer(torch.cat([prompt_ids, bot_tok], dim=1))
+        out = self.backbone.model(inputs_embeds=prefix_embeds, use_cache=True)
+        cache = out.past_key_values
+        h_t = out.last_hidden_state[:, -1:, :]
+        prev_e = prefix_embeds[:, -1:, :]
+
         collected_latents: List[List[float]] = []
+        next_e: Optional[torch.Tensor] = None
 
         for step in range(K):
-            out = self.backbone(inputs_embeds=inputs_embeds, output_hidden_states=True, use_cache=False)
-            h_t = out.hidden_states[-1][:, -1:, :]
             collected_latents.append(h_t.squeeze(0).squeeze(0).float().cpu().tolist())
             next_e, _ = self._transform_latent(h_t, prev_e, step)
-            inputs_embeds = torch.cat([inputs_embeds, next_e], dim=1)
             prev_e = next_e
+            if step < K - 1:
+                out = self.backbone.model(inputs_embeds=next_e, past_key_values=cache, use_cache=True)
+                cache = out.past_key_values
+                h_t = out.last_hidden_state[:, -1:, :]
 
-        inputs_embeds = torch.cat([inputs_embeds, embed_layer(eot_tok)], dim=1)
+        eot_embed = embed_layer(eot_tok)
+        tail_in = torch.cat([next_e, eot_embed], dim=1) if next_e is not None else eot_embed
 
         generated_ids: List[int] = []
-        cur_embeds = inputs_embeds
+        out = self.backbone(inputs_embeds=tail_in, past_key_values=cache, use_cache=True)
+        cache = out.past_key_values
         for _ in range(max_new_tokens):
-            out = self.backbone(inputs_embeds=cur_embeds, use_cache=False)
             next_tok = torch.argmax(out.logits[:, -1, :], dim=-1)
             tok_id = next_tok.item()
             if tok_id == self.tokenizer.eos_token_id:
                 break
             generated_ids.append(tok_id)
-            cur_embeds = torch.cat([cur_embeds, embed_layer(next_tok.unsqueeze(0))], dim=1)
+            out = self.backbone(
+                inputs_embeds=embed_layer(next_tok.unsqueeze(0)),
+                past_key_values=cache,
+                use_cache=True,
+            )
+            cache = out.past_key_values
 
         gen_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         return gen_text, collected_latents

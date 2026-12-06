@@ -43,6 +43,41 @@ def format_target(sample: Dict, mode: str, replace_ratio: float) -> str:
     return ans
 
 
+def collate_batch(samples: List[Dict], tokenizer, mode: str, replace_ratio: float, device: torch.device):
+    pad_id = tokenizer.pad_token_id
+    prompt_seqs = [
+        tokenizer(s["prompt"], add_special_tokens=True).input_ids for s in samples
+    ]
+    target_seqs = [
+        tokenizer(format_target(s, mode, replace_ratio), add_special_tokens=False).input_ids
+        + [tokenizer.eos_token_id]
+        for s in samples
+    ]
+
+    max_p = max(len(p) for p in prompt_seqs)
+    max_t = max(len(t) for t in target_seqs)
+    bsz = len(samples)
+
+    prompt_ids = torch.full((bsz, max_p), pad_id, dtype=torch.long)
+    prompt_mask = torch.zeros((bsz, max_p), dtype=torch.long)
+    for i, p in enumerate(prompt_seqs):
+        prompt_ids[i, max_p - len(p) :] = torch.tensor(p, dtype=torch.long)
+        prompt_mask[i, max_p - len(p) :] = 1
+
+    target_ids = torch.full((bsz, max_t), pad_id, dtype=torch.long)
+    target_mask = torch.zeros((bsz, max_t), dtype=torch.long)
+    for i, t in enumerate(target_seqs):
+        target_ids[i, : len(t)] = torch.tensor(t, dtype=torch.long)
+        target_mask[i, : len(t)] = 1
+
+    return (
+        prompt_ids.to(device),
+        prompt_mask.to(device),
+        target_ids.to(device),
+        target_mask.to(device),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="src/config.yaml")
@@ -73,8 +108,23 @@ def main():
     )
     random.shuffle(train_data)
 
-    optimizer = AdamW(model.parameters(), lr=float(tcfg["lr"]), weight_decay=float(tcfg["weight_decay"]))
+    batch_size = int(tcfg.get("batch_size", 4))
     grad_accum = int(tcfg["grad_accum_steps"])
+    epochs = int(tcfg["epochs"])
+    steps_per_epoch = math.ceil(len(train_data) / batch_size)
+    total_opt_steps = max(1, math.ceil(steps_per_epoch / grad_accum) * epochs)
+    warmup_steps = max(1, int(0.05 * total_opt_steps))
+
+    optimizer = AdamW(model.parameters(), lr=float(tcfg["lr"]), weight_decay=float(tcfg["weight_decay"]))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
     max_seconds = float(tcfg["max_minutes"]) * 60.0
     start_time = time.time()
 
@@ -82,32 +132,40 @@ def main():
     global_step = 0
     status = "SUCCESS"
 
-    for epoch in range(int(tcfg["epochs"])):
+    for epoch in range(epochs):
         replace_ratio = min(1.0, (epoch + 1) / max(1, int(tcfg["curriculum_stages"])))
         random.shuffle(train_data)
-        pbar = tqdm(train_data, desc=f"Epoch {epoch+1}/{tcfg['epochs']} (latent_ratio={replace_ratio:.2f})")
+        batches = [train_data[i : i + batch_size] for i in range(0, len(train_data), batch_size)]
+        pbar = tqdm(batches, desc=f"Epoch {epoch+1}/{epochs} (latent_ratio={replace_ratio:.2f})")
 
         optimizer.zero_grad()
         running_loss = 0.0
+        accum_count = 0
 
-        for step_idx, sample in enumerate(pbar):
+        for step_idx, batch_samples in enumerate(pbar):
             if time.time() - start_time > max_seconds:
                 print(f"[train] Time limit ({tcfg['max_minutes']} min) reached. Saving checkpoint...")
                 status = "TIMEOUT_SAVED"
                 break
 
-            prompt_ids = tokenizer(sample["prompt"], return_tensors="pt").input_ids.to(device)
-            target_text = format_target(sample, cfg["latent"]["mode"], replace_ratio) + tokenizer.eos_token
-            target_ids = tokenizer(target_text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+            prompt_ids, prompt_mask, target_ids, target_mask = collate_batch(
+                batch_samples, tokenizer, cfg["latent"]["mode"], replace_ratio, device
+            )
 
             if cfg["latent"]["mode"] == "text_cot":
                 full_ids = torch.cat([prompt_ids, target_ids], dim=1)
-                labels = full_ids.clone()
-                labels[:, : prompt_ids.shape[1]] = -100
-                out = model.backbone(input_ids=full_ids, labels=labels)
+                full_mask = torch.cat([prompt_mask, target_mask], dim=1)
+                target_labels = target_ids.masked_fill(target_mask == 0, -100)
+                labels = torch.cat([torch.full_like(prompt_ids, -100), target_labels], dim=1)
+                out = model.backbone(input_ids=full_ids, attention_mask=full_mask, labels=labels)
                 loss = out.loss
             else:
-                res = model.forward_coconut(prompt_ids, target_ids)
+                res = model.forward_coconut(
+                    prompt_ids,
+                    target_ids,
+                    prompt_mask=prompt_mask,
+                    target_mask=target_mask,
+                )
                 loss = res["loss"]
 
             if torch.isnan(loss) or torch.isinf(loss):
@@ -117,16 +175,23 @@ def main():
 
             (loss / grad_accum).backward()
             running_loss += loss.item()
+            accum_count += 1
 
-            if (step_idx + 1) % grad_accum == 0:
+            is_last_batch = (step_idx + 1) == len(batches)
+            if accum_count == grad_accum or is_last_batch:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(tcfg["max_grad_norm"]))
                 optimizer.step()
+                scheduler.step()
                 optimizer.zero_grad()
                 global_step += 1
 
                 if global_step % int(tcfg["log_interval"]) == 0:
-                    pbar.set_postfix({"loss": f"{running_loss / grad_accum:.4f}"})
+                    pbar.set_postfix({
+                        "loss": f"{running_loss / accum_count:.4f}",
+                        "lr": f"{scheduler.get_last_lr()[0]:.1e}",
+                    })
                 running_loss = 0.0
+                accum_count = 0
 
         if status != "SUCCESS":
             break
