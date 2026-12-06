@@ -12,13 +12,16 @@ latent:
   vq_interval: 4
   vq_codebook_size: 256
   use_thought_mlp: true     # 潜在空間用の軽量射影MLP
+  use_soft_vocab: true      # Top-k Soft-Vocab + Continuous ハイブリッド潜在射影
+  soft_vocab_topk: 64
+  soft_vocab_tau: 1.0
 
 training:
   seed: 42
   max_minutes: 12.0         # RTX 5080での1実験上限時間（分）
-  epochs: 3
+  epochs: 4
   batch_size: 8
-  grad_accum_steps: 2
+  grad_accum_steps: 1
   lr: 5.0e-5
   weight_decay: 0.01
   max_grad_norm: 1.0
@@ -26,8 +29,9 @@ training:
   variance_reg_weight: 0.005 # Representation Collapse防止用の分散正則化重み
   use_aux_state_loss: true  # 中間状態予測補助ロス（Task A: 座標+回避, Task B: 中間ノード）
   aux_spatial_mse_weight: 10.0
-  aux_spatial_col_weight: 20.0
+  aux_spatial_col_weight: 50.0
   aux_graph_weight: 0.3
+  spatial_decimals: 3       # 64トークン上限内での打ち切り防止
   log_interval: 20
 
 data:

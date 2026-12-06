@@ -29,10 +29,22 @@ def load_jsonl(path: str, limit: int) -> List[Dict]:
     return rows
 
 
-def format_target(sample: Dict, mode: str, replace_ratio: float) -> str:
+def format_target(sample: Dict, mode: str, replace_ratio: float, spatial_decimals: int = 3) -> str:
     """カリキュラム比率に応じて言語CoTを先頭から削り、残りのCoT＋最終回答を返す"""
     steps = sample.get("cot_steps", [])
-    ans = f"Answer: {sample['answer']}"
+    if mode != "text_cot" and sample.get("task") == "spatial" and "target_waypoints" in sample and spatial_decimals > 0:
+        fmt = f"{{:.{spatial_decimals}f}}"
+        wps = sample["target_waypoints"]
+        ans = "Answer: " + " ".join(
+            f"({fmt.format(w[0])}, {fmt.format(w[1])})" for w in wps
+        )
+        steps = [
+            f"Step {i+1}: avoid nearby obstacles and move to ({fmt.format(w[0])}, {fmt.format(w[1])})"
+            for i, w in enumerate(wps)
+        ]
+    else:
+        ans = f"Answer: {sample['answer']}"
+
     if mode == "text_cot":
         return "\n".join(steps) + "\n" + ans
 
@@ -43,13 +55,38 @@ def format_target(sample: Dict, mode: str, replace_ratio: float) -> str:
     return ans
 
 
-def collate_batch(samples: List[Dict], tokenizer, mode: str, replace_ratio: float, device: torch.device):
+def make_bucketed_batches(data: List[Dict], batch_size: int) -> List[List[Dict]]:
+    """長さバケット化ミニバッチ生成（パディング無駄を削減しつつ毎エポック完全にシャッフル）"""
+    shuffled = data[:]
+    random.shuffle(shuffled)
+    pool_size = batch_size * 16
+    batches: List[List[Dict]] = []
+    for i in range(0, len(shuffled), pool_size):
+        pool = shuffled[i : i + pool_size]
+        pool.sort(key=lambda s: len(s["prompt"]))
+        for j in range(0, len(pool), batch_size):
+            batches.append(pool[j : j + batch_size])
+    random.shuffle(batches)
+    return batches
+
+
+def collate_batch(
+    samples: List[Dict],
+    tokenizer,
+    mode: str,
+    replace_ratio: float,
+    device: torch.device,
+    spatial_decimals: int = 3,
+):
     pad_id = tokenizer.pad_token_id
     prompt_seqs = [
         tokenizer(s["prompt"], add_special_tokens=True).input_ids for s in samples
     ]
     target_seqs = [
-        tokenizer(format_target(s, mode, replace_ratio), add_special_tokens=False).input_ids
+        tokenizer(
+            format_target(s, mode, replace_ratio, spatial_decimals=spatial_decimals),
+            add_special_tokens=False,
+        ).input_ids
         + [tokenizer.eos_token_id]
         for s in samples
     ]
@@ -132,10 +169,11 @@ def main():
     global_step = 0
     status = "SUCCESS"
 
+    spatial_decimals = int(tcfg.get("spatial_decimals", 3))
+
     for epoch in range(epochs):
         replace_ratio = min(1.0, (epoch + 1) / max(1, int(tcfg["curriculum_stages"])))
-        random.shuffle(train_data)
-        batches = [train_data[i : i + batch_size] for i in range(0, len(train_data), batch_size)]
+        batches = make_bucketed_batches(train_data, batch_size)
         pbar = tqdm(batches, desc=f"Epoch {epoch+1}/{epochs} (latent_ratio={replace_ratio:.2f})")
 
         optimizer.zero_grad()
@@ -149,7 +187,12 @@ def main():
                 break
 
             prompt_ids, prompt_mask, target_ids, target_mask = collate_batch(
-                batch_samples, tokenizer, cfg["latent"]["mode"], replace_ratio, device
+                batch_samples,
+                tokenizer,
+                cfg["latent"]["mode"],
+                replace_ratio,
+                device,
+                spatial_decimals=spatial_decimals,
             )
 
             if cfg["latent"]["mode"] == "text_cot":

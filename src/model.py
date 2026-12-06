@@ -128,6 +128,16 @@ class CoconutLatentWrapper(nn.Module):
             self.spatial_wp_head = None
             self.graph_node_head = None
 
+        self.use_soft_vocab = bool(latent_cfg.get("use_soft_vocab", False))
+        self.soft_vocab_topk = int(latent_cfg.get("soft_vocab_topk", 64))
+        self.soft_vocab_tau = float(latent_cfg.get("soft_vocab_tau", 1.0))
+        if self.use_soft_vocab:
+            self.vocab_gate = nn.Linear(hidden_size, 1)
+            nn.init.zeros_(self.vocab_gate.weight)
+            nn.init.zeros_(self.vocab_gate.bias)
+        else:
+            self.vocab_gate = None
+
     def _compute_aux_state_loss(
         self, stacked_latents: torch.Tensor, batch_samples: Optional[List[Dict]]
     ) -> torch.Tensor:
@@ -180,8 +190,8 @@ class CoconutLatentWrapper(nn.Module):
                     t = torch.clamp(t, 0.0, 1.0)
                     proj = p1.unsqueeze(1) + t.unsqueeze(-1) * d_seg.unsqueeze(1)  # [5, M, 2]
                     dists = torch.sqrt(((proj - centers.unsqueeze(0)) ** 2).sum(dim=-1) + 1e-8)
-                    penetration = F.relu(radii.unsqueeze(0) + 0.03 - dists)
-                    col_loss = (penetration ** 2).mean()
+                    penetration = F.relu(radii.unsqueeze(0) + 0.04 - dists)
+                    col_loss = (penetration ** 2).sum() / 5.0
                 else:
                     col_loss = zero
 
@@ -218,11 +228,22 @@ class CoconutLatentWrapper(nn.Module):
         h_f = h_t.float()
         prev_f = prev_e.float()
 
-        z = self.step_norm(h_f)
-        if self.use_thought_mlp:
-            z = self.post_norm(z + self.thought_mlp(z))
+        z_norm = self.step_norm(h_f)
+        z_cont = self.post_norm(z_norm + self.thought_mlp(z_norm)) if self.use_thought_mlp else z_norm
         if self.latent_embed_scale is not None:
-            z = z * self.latent_embed_scale
+            z_cont = z_cont * self.latent_embed_scale
+
+        if self.use_soft_vocab and self.vocab_gate is not None:
+            logits = self.backbone.lm_head(h_t)
+            top_vals, top_idx = torch.topk(logits, k=self.soft_vocab_topk, dim=-1)
+            probs = F.softmax(top_vals.float() / self.soft_vocab_tau, dim=-1)
+            embed_w = self.backbone.get_input_embeddings().weight
+            top_embeds = F.embedding(top_idx, embed_w).float()
+            e_vocab = (probs.unsqueeze(-1) * top_embeds).sum(dim=-2)
+            gate = torch.sigmoid(self.vocab_gate(z_norm))
+            z = gate * e_vocab + (1.0 - gate) * z_cont
+        else:
+            z = z_cont
 
         aux_loss = torch.tensor(0.0, device=h_t.device, dtype=torch.float32)
 
