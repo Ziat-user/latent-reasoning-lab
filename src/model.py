@@ -332,9 +332,31 @@ class CoconutLatentWrapper(nn.Module):
             inputs_embeds=tail_embeds,
             attention_mask=full_mask,
             past_key_values=cache,
-            labels=tail_labels,
             use_cache=False,
         )
+
+        shift_logits = final_out.logits[:, :-1, :].float()
+        shift_labels = tail_labels[:, 1:]
+        tok_loss = F.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.shape[-1]),
+            shift_labels.reshape(-1),
+            ignore_index=-100,
+            reduction="none",
+        ).view(bsz, -1)
+        valid_counts = (shift_labels != -100).sum(dim=1).clamp(min=1).float()
+        sample_lm_losses = tok_loss.sum(dim=1) / valid_counts
+
+        sp_lm_w = float(self.cfg["training"].get("spatial_lm_weight", 1.0))
+        gr_lm_w = float(self.cfg["training"].get("graph_lm_weight", 1.0))
+        if batch_samples is not None and (sp_lm_w != 1.0 or gr_lm_w != 1.0):
+            weights = torch.tensor(
+                [sp_lm_w if s.get("task") == "spatial" else gr_lm_w for s in batch_samples],
+                device=device,
+                dtype=torch.float32,
+            )
+            lm_loss = (sample_lm_losses * weights).mean()
+        else:
+            lm_loss = sample_lm_losses.mean()
 
         stacked_latents = torch.stack(latent_states, dim=1) if len(latent_states) > 0 else None
 
@@ -344,10 +366,11 @@ class CoconutLatentWrapper(nn.Module):
             stacked = stacked_latents.float()  # [B, K, D]
             u = F.normalize(stacked, p=2, dim=-1)
             B_cur, K_cur, D_cur = u.shape
+            cos_margin = float(self.cfg["training"].get("cos_sim_margin", 0.72))
             if B_cur > 1:
                 sim = torch.einsum("bkd,ckd->kbc", u, u)
                 eye = torch.eye(B_cur, device=device, dtype=torch.bool).unsqueeze(0)
-                off_diag = F.relu(sim.masked_fill(eye, 0.0) - 0.55)
+                off_diag = F.relu(sim.masked_fill(eye, 0.0) - cos_margin)
                 inter_sample_loss = off_diag.sum() / float(K_cur * B_cur * (B_cur - 1))
             else:
                 inter_sample_loss = torch.tensor(0.0, device=device)
@@ -359,9 +382,11 @@ class CoconutLatentWrapper(nn.Module):
                 step_div_loss = torch.tensor(0.0, device=device)
 
             flat = stacked.reshape(-1, D_cur)
-            dim_std = torch.sqrt(flat.var(dim=0, unbiased=False) + 1e-4)
+            dim_var = flat.var(dim=0, unbiased=False)
+            dim_std = torch.sqrt(dim_var + 1e-4)
             floor_loss = F.relu(0.1 - dim_std).mean()
-            var_loss = inter_sample_loss + 0.5 * step_div_loss + floor_loss
+            ceil_loss = 0.05 * F.relu(dim_var - 12.0).mean()
+            var_loss = inter_sample_loss + 0.5 * step_div_loss + floor_loss + ceil_loss
 
         state_loss = (
             self._compute_aux_state_loss(stacked_latents, batch_samples)
@@ -370,15 +395,15 @@ class CoconutLatentWrapper(nn.Module):
         )
 
         total_loss = (
-            final_out.loss
-            + aux_loss
-            + var_w * var_loss.to(final_out.loss.dtype)
-            + state_loss.to(final_out.loss.dtype)
+            lm_loss
+            + aux_loss.float()
+            + var_w * var_loss
+            + state_loss
         )
 
         return {
             "loss": total_loss,
-            "lm_loss": final_out.loss.detach(),
+            "lm_loss": lm_loss.detach(),
             "latent_states": stacked_latents.detach() if stacked_latents is not None else None,
         }
 

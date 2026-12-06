@@ -25,13 +25,18 @@ training:
   lr: 5.0e-5
   weight_decay: 0.01
   max_grad_norm: 1.0
-  curriculum_stages: 2      # 言語CoTから潜在トークンへ段階的に置換するステージ数
-  variance_reg_weight: 0.005 # Representation Collapse防止用の分散正則化重み
+  curriculum_stages: 1      # 補助ヘッド＋アンカー併用によりEpoch 1から本番フォーマット統一
+  variance_reg_weight: 0.02 # 表現コーン保護付き崩壊防止正則化（上限テザー付き）
+  cos_sim_margin: 0.72      # Qwen2.5本来の異方性コーンを壊さずに0.95崩壊を防止
   use_aux_state_loss: true  # 中間状態予測補助ロス（Task A: 座標+回避, Task B: 中間ノード）
-  aux_spatial_mse_weight: 10.0
-  aux_spatial_col_weight: 50.0
-  aux_graph_weight: 0.3
+  aux_spatial_mse_weight: 15.0
+  aux_spatial_col_weight: 60.0
+  aux_graph_weight: 0.25
+  spatial_lm_weight: 1.5    # Task AのLM勾配を長いGraphアンカーに対して均衡保護
+  graph_lm_weight: 1.0
   spatial_decimals: 3       # 64トークン上限内での打ち切り防止
+  hybrid_graph_anchor: true # Task B: 潜在先読み後の周期的離散アンカー（d<=8全ホップ, d=16は2-hop毎）
+  anchor_max_hops: 8
   log_interval: 20
 
 data:

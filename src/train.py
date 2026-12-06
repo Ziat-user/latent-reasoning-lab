@@ -29,9 +29,33 @@ def load_jsonl(path: str, limit: int) -> List[Dict]:
     return rows
 
 
-def format_target(sample: Dict, mode: str, replace_ratio: float, spatial_decimals: int = 3) -> str:
+def format_graph_anchor(sample: Dict, anchor_max_hops: int = 8) -> str:
+    """周期的離散アンカー（最大 anchor_max_hops 区間、d<=8は全ホップ1-hop、d=16は2-hop毎リセット）"""
+    path = sample.get("path_nodes", [])
+    ans = f"Answer: {sample['answer']}"
+    if len(path) < 2:
+        return ans
+    depth = len(path) - 1
+    stride = max(1, (depth + anchor_max_hops - 1) // anchor_max_hops)
+    anchors = [path[i] for i in range(0, depth, stride)]
+    if anchors[-1] != path[-1]:
+        anchors.append(path[-1])
+    return "->".join(anchors) + "\n" + ans
+
+
+def format_target(
+    sample: Dict,
+    mode: str,
+    replace_ratio: float,
+    spatial_decimals: int = 3,
+    hybrid_graph_anchor: bool = False,
+    anchor_max_hops: int = 8,
+) -> str:
     """カリキュラム比率に応じて言語CoTを先頭から削り、残りのCoT＋最終回答を返す"""
     steps = sample.get("cot_steps", [])
+    if mode != "text_cot" and sample.get("task") == "graph" and hybrid_graph_anchor:
+        return format_graph_anchor(sample, anchor_max_hops=anchor_max_hops)
+
     if mode != "text_cot" and sample.get("task") == "spatial" and "target_waypoints" in sample and spatial_decimals > 0:
         fmt = f"{{:.{spatial_decimals}f}}"
         wps = sample["target_waypoints"]
@@ -77,6 +101,8 @@ def collate_batch(
     replace_ratio: float,
     device: torch.device,
     spatial_decimals: int = 3,
+    hybrid_graph_anchor: bool = False,
+    anchor_max_hops: int = 8,
 ):
     pad_id = tokenizer.pad_token_id
     prompt_seqs = [
@@ -84,7 +110,14 @@ def collate_batch(
     ]
     target_seqs = [
         tokenizer(
-            format_target(s, mode, replace_ratio, spatial_decimals=spatial_decimals),
+            format_target(
+                s,
+                mode,
+                replace_ratio,
+                spatial_decimals=spatial_decimals,
+                hybrid_graph_anchor=hybrid_graph_anchor,
+                anchor_max_hops=anchor_max_hops,
+            ),
             add_special_tokens=False,
         ).input_ids
         + [tokenizer.eos_token_id]
@@ -170,6 +203,8 @@ def main():
     status = "SUCCESS"
 
     spatial_decimals = int(tcfg.get("spatial_decimals", 3))
+    hybrid_graph_anchor = bool(tcfg.get("hybrid_graph_anchor", False))
+    anchor_max_hops = int(tcfg.get("anchor_max_hops", 8))
 
     for epoch in range(epochs):
         replace_ratio = min(1.0, (epoch + 1) / max(1, int(tcfg["curriculum_stages"])))
@@ -193,6 +228,8 @@ def main():
                 replace_ratio,
                 device,
                 spatial_decimals=spatial_decimals,
+                hybrid_graph_anchor=hybrid_graph_anchor,
+                anchor_max_hops=anchor_max_hops,
             )
 
             if cfg["latent"]["mode"] == "text_cot":
