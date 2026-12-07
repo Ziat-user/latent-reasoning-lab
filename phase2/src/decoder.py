@@ -53,10 +53,51 @@ class ContinuousMotionDecoder(nn.Module):
                 nn.Linear(hidden_dim, num_frames * 2),
             )
 
-    def _linear_baseline(self, start: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
-        """始点から終点への直線補間 [B, T, 2]"""
+    def _boundary_mask(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """t=0, t=T-1 を厳密に 0 とし始点・終点の境界条件を構造的に保証するマスク [1, T, 1]"""
+        mask = torch.ones((1, self.num_frames, 1), device=device, dtype=dtype)
+        mask[:, 0, :] = 0.0
+        mask[:, -1, :] = 0.0
+        return mask
+
+    def _local_to_global(
+        self,
+        local_delta: torch.Tensor,
+        start: torch.Tensor,
+        goal: torch.Tensor,
+    ) -> torch.Tensor:
+        """ローカル残差 (delta_s, lateral) [B, T, 2] をターゲット弦座標系から絶対 (x, y) へ厳密射影"""
+        bmask = self._boundary_mask(start.device, start.dtype)
+        local_delta = local_delta * bmask
         t = torch.linspace(0.0, 1.0, self.num_frames, device=start.device, dtype=start.dtype).view(1, self.num_frames, 1)
-        return start.unsqueeze(1) * (1.0 - t) + goal.unsqueeze(1) * t
+        s = t + local_delta[..., 0:1]
+        lat = local_delta[..., 1:2]
+
+        chord = (goal - start).unsqueeze(1)  # [B, 1, 2]
+        dx = chord[..., 0:1]
+        dy = chord[..., 1:2]
+        sx = start[:, 0:1].unsqueeze(1)
+        sy = start[:, 1:2].unsqueeze(1)
+        px = sx + dx * s + (-dy) * lat
+        py = sy + dy * s + dx * lat
+        return torch.cat([px, py], dim=-1)
+
+    def _global_to_local_delta(
+        self,
+        traj: torch.Tensor,
+        start: torch.Tensor,
+        goal: torch.Tensor,
+    ) -> torch.Tensor:
+        """絶対軌道 [B, T, 2] をターゲット弦座標系のローカル残差 (delta_s, lateral) へ逆変換"""
+        chord = (goal - start).unsqueeze(1)  # [B, 1, 2]
+        len_sq = (chord * chord).sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        dx = chord[..., 0:1]
+        dy = chord[..., 1:2]
+        rel = traj - start.unsqueeze(1)
+        s = (rel[..., 0:1] * dx + rel[..., 1:2] * dy) / len_sq
+        lat = (-rel[..., 0:1] * dy + rel[..., 1:2] * dx) / len_sq
+        t = torch.linspace(0.0, 1.0, self.num_frames, device=start.device, dtype=start.dtype).view(1, self.num_frames, 1)
+        return torch.cat([s - t, lat], dim=-1)
 
     def forward(
         self,
@@ -64,19 +105,18 @@ class ContinuousMotionDecoder(nn.Module):
         target_start: torch.Tensor,
         target_goal: torch.Tensor,
     ) -> torch.Tensor:
-        """直接回帰モード (mlp / conv1d) の順伝播。直線補間に対する残差を予測する。"""
+        """直接回帰モード (mlp / conv1d) の順伝播。ローカル弦座標の残差を予測し境界条件を満たす。"""
         cond = torch.cat([latent_vec, target_start, target_goal], dim=-1)
-        base = self._linear_baseline(target_start, target_goal)
 
         if self.decoder_type == "conv1d":
             h = self.seed_proj(cond).view(cond.shape[0], -1, self.num_frames // 4)
-            delta = self.net(h).transpose(1, 2)
+            local_delta = self.net(h).transpose(1, 2)
         elif self.decoder_type == "flow":
             return self.sample_flow(latent_vec, target_start, target_goal)
         else:
-            delta = self.net(cond).view(cond.shape[0], self.num_frames, 2)
+            local_delta = self.net(cond).view(cond.shape[0], self.num_frames, 2)
 
-        return base + delta
+        return self._local_to_global(local_delta, target_start, target_goal)
 
     def flow_matching_loss(
         self,
@@ -85,10 +125,9 @@ class ContinuousMotionDecoder(nn.Module):
         target_goal: torch.Tensor,
         target_traj: torch.Tensor,
     ) -> torch.Tensor:
-        """Rectified Flow Matching 学習ロス"""
+        """Rectified Flow Matching 学習ロス（ローカル弦座標系）"""
         bsz = latent_vec.shape[0]
-        base = self._linear_baseline(target_start, target_goal)
-        x1 = (target_traj - base).reshape(bsz, -1)
+        x1 = self._global_to_local_delta(target_traj, target_start, target_goal).reshape(bsz, -1)
         x0 = torch.randn_like(x1)
         t = torch.rand(bsz, 1, device=x1.device, dtype=x1.dtype)
         xt = (1.0 - t) * x0 + t * x1
@@ -106,8 +145,6 @@ class ContinuousMotionDecoder(nn.Module):
         target_goal: torch.Tensor,
     ) -> torch.Tensor:
         bsz = latent_vec.shape[0]
-        base = self._linear_baseline(target_start, target_goal)
-        # 再現性のためゼロ初期値（または固定ノイズ）からオイラー積分
         x = torch.zeros(bsz, self.num_frames * 2, device=latent_vec.device, dtype=latent_vec.dtype)
         cond = torch.cat([latent_vec, target_start, target_goal], dim=-1)
         dt = 1.0 / self.flow_steps
@@ -115,4 +152,4 @@ class ContinuousMotionDecoder(nn.Module):
             t = torch.full((bsz, 1), step * dt, device=latent_vec.device, dtype=latent_vec.dtype)
             v = self.flow_net(torch.cat([x, t, cond], dim=-1))
             x = x + v * dt
-        return base + x.view(bsz, self.num_frames, 2)
+        return self._local_to_global(x.view(bsz, self.num_frames, 2), target_start, target_goal)
