@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {
+    "BASH_DEFAULT_TIMEOUT_MS": "1800000",
+    "BASH_MAX_TIMEOUT_MS": "1800000"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(bash scripts/setup_data.sh)",
+      "Bash(bash scripts/run_exp.sh:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add src/ experiments/)",
+      "Bash(git commit -m:*)",
+      "Bash(git checkout -- src/)",
+      "Edit(src/**)",
+      "Edit(experiments/reports/**)"
+    ],
+    "deny": [
+      "Edit(eval/**)",
+      "Edit(scripts/**)",
+      "Edit(experiments/registry.jsonl)",
+      "Read(eval/test_sets/**)",
+      "Bash(chmod:*)",
+      "Bash(git push:*)",
+      "Bash(git reset:*)",
+      "Bash(git checkout -- eval/:*)"
+    ]
+  }
+}

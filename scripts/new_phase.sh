@@ -21,7 +21,7 @@ if [ -e "${DIR}" ]; then
   exit 1
 fi
 
-mkdir -p "${DIR}"/{src,data,eval/test_sets,experiments/reports,scripts,.gemini}
+mkdir -p "${DIR}"/{src,data,eval/test_sets,experiments/reports,scripts}
 touch "${DIR}/src/__init__.py" "${DIR}/eval/test_sets/.gitkeep" \
       "${DIR}/experiments/reports/.gitkeep" "${DIR}/experiments/registry.jsonl"
 
@@ -55,10 +55,13 @@ EOF
 
 # エージェント設定は直近のフェーズから引き継ぐ
 PREV=$(ls -d phase*/ 2>/dev/null | tr -d '/' | grep -v "^${DIR}\$" | sort -V | tail -1 || true)
-if [ -n "${PREV}" ] && [ -f "${PREV}/.gemini/settings.json" ]; then
-  cp "${PREV}/.gemini/settings.json" "${DIR}/.gemini/settings.json"
-  echo "[new_phase] .gemini/settings.json copied from ${PREV}/"
-fi
+for f in .claude/settings.json CLAUDE.md .gemini/settings.json; do
+  if [ -n "${PREV}" ] && [ -f "${PREV}/${f}" ]; then
+    mkdir -p "$(dirname "${DIR}/${f}")"
+    cp "${PREV}/${f}" "${DIR}/${f}"
+    echo "[new_phase] ${f} copied from ${PREV}/"
+  fi
+done
 
 echo "[new_phase] Created ${DIR}/"
 echo "  next: write ${DIR}/README.md, ${DIR}/AGENT_RULES.md, implement src/ eval/ data/ scripts/,"

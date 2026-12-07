@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ $# -lt 1 ]; then
-  echo "Usage: bash scripts/run_exp.sh <run_id> [--mode text_bridge|latent_bridge]"
+  echo "Usage: bash scripts/run_exp.sh <run_id> [--mode text_bridge|text_numeric_bridge|latent_bridge|mlp_direct] [--epochs N]"
   exit 1
 fi
 
