@@ -9,6 +9,8 @@ venv/
 # 全フェーズ (phaseN/) 共通
 **/data/*.jsonl
 **/eval/test_sets/*.jsonl
+**/eval/val_sets/*.jsonl
+**/eval/heldout/*.jsonl
 checkpoints/
 *.pt
 *.pth

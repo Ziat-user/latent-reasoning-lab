@@ -2,8 +2,12 @@
 # 新しいフェーズの雛形を phaseN/ に作る。
 # Usage: bash scripts/new_phase.sh <N> "<フェーズ名（日本語可）>"
 #   例: bash scripts/new_phase.sh 3 "マルチモーダル潜在推論"
-# 作成後: phaseN/ の README.md・AGENT_RULES.md を書き、src/ eval/ data/ scripts/ を実装し、
+# 作成後: phaseN/ の README.md・AGENT_RULES.md の TODO を埋め、src/ eval/ data/ scripts/ を実装し、
 #         直下 README.md のフェーズ表に 1 行追加する。
+#
+# AGENT_RULES.md の雛形には Phase 1/2 の再検証で得た評価設計の教訓（2 章）が最初から入っている。
+#   - eval/val_sets/ : エージェントが実験ループで見てよい検証セット
+#   - eval/heldout/  : フェーズ終了時に人間が 1 回だけ使う本番テスト（エージェントは参照禁止）
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -21,36 +25,80 @@ if [ -e "${DIR}" ]; then
   exit 1
 fi
 
-mkdir -p "${DIR}"/{src,data,eval/test_sets,experiments/reports,scripts}
-touch "${DIR}/src/__init__.py" "${DIR}/eval/test_sets/.gitkeep" \
+mkdir -p "${DIR}"/{src,data,eval/val_sets,eval/heldout,experiments/reports,scripts}
+touch "${DIR}/src/__init__.py" "${DIR}/eval/val_sets/.gitkeep" "${DIR}/eval/heldout/.gitkeep" \
       "${DIR}/experiments/reports/.gitkeep" "${DIR}/experiments/registry.jsonl"
 
-cat > "${DIR}/README.md" <<EOF
-# Phase ${N}: ${NAME}
+# プレースホルダ __N__ / __NAME__ / __DIR__ を置換して書き出す
+render() {
+  sed -e "s|__N__|${N}|g" -e "s|__NAME__|${NAME}|g" -e "s|__DIR__|${DIR}|g" > "$1"
+}
+
+render "${DIR}/README.md" <<'EOF'
+# Phase __N__: __NAME__
 
 ## 目的 / 仮説
 TODO
 
 ## ベンチマークタスク
-TODO
+TODO（入力・出力・評価指標・チャンスレベル／自明解の成績）
+
+## 比較対照
+TODO（提案手法の本質を取り除いた最も強い対照を必ず含める）
 
 ## 立ち上げ手順 (WSL2)
-\`\`\`bash
-cd ${DIR}                           # 以下のパスはすべて ${DIR}/ 基準
+```bash
+cd __DIR__                          # 以下のパスはすべて __DIR__/ 基準
 source ../.venv/bin/activate        # 直下の共有 venv
 bash scripts/setup_data.sh          # データ生成 & eval/ の読み取り専用ロック
-bash scripts/run_exp.sh p${N}_000_baseline   # Run 0
-\`\`\`
-Run 0 が完了したら、コーディングエージェントを \`${DIR}/\` をカレントにして起動し、\`AGENT_RULES.md\` に従って自律ループを開始する。
+bash scripts/run_exp.sh p__N___000_baseline   # Run 0（対照をすべて含める）
+```
+Run 0 が完了したら、コーディングエージェントを `__DIR__/` をカレントにして起動し、`AGENT_RULES.md` に従って自律ループを開始する。
+フェーズ終了時は、人間が本番テスト（`eval/heldout/`）を最終候補と対照に対して 1 回だけ実行する。
 EOF
 
-cat > "${DIR}/AGENT_RULES.md" <<EOF
-# AGENT_RULES.md — 自律研究エージェント憲法 (Phase ${N}: ${NAME})
+render "${DIR}/AGENT_RULES.md" <<'EOF'
+# AGENT_RULES.md — 自律研究エージェント憲法 (Phase __N__: __NAME__)
 
-作業ディレクトリは常に \`${DIR}/\`。他フェーズのディレクトリには触れない。
-run_id は \`p${N}_NNN_<短い説明>\` の形式とする。
+作業ディレクトリは常に `__DIR__/`。他フェーズのディレクトリには触れない。
+run_id は `p__N___NNN_<短い説明>` の形式とする。
 
-TODO: 前フェーズの AGENT_RULES.md を参考に、禁止事項・ゲート条件・ループ手順を書く。
+---
+
+## 1. 研究目標とゲート条件
+TODO: 何を示せばこのフェーズの問いに答えたことになるかを、対照との比較で書く。
+
+---
+
+## 2. 評価設計の必須ルール（Phase 1/2 の再検証からの教訓）
+1. **最も強い対照と比べる。** 提案手法の本質（LLM、潜在経路など）を取り除いた対照（例: LLM なしの小さなモデル）を必ず置く。対照にも同じ学習予算を与える。提案手法側の改良（デコーダなど）が対照にも効く場合は、対照を測り直してから比較する。
+2. **チャンスレベルと自明解を併記する。** 分類・選択課題では、チャンスレベルと単純なヒューリスティックの成績を report に書く。
+3. **不確かさを示す。** 正答率には 95% 信頼区間を付ける。ゲート判定に使う最終候補は 3 seed 以上で再現する。
+4. **検証と本番を分ける。** 実験ループで見てよいのは検証セット（`eval/val_sets/`）の結果だけ。本番テスト（`eval/heldout/`）はフェーズ終了時に人間が 1 回だけ実行する。
+5. **評価条件を欠かさない。** 評価は全条件（深度、分割など）を含む。生成上限などの制約で正解フォーマットが打ち切られていないかを確認する。
+6. **主張は対照ごとに書く。** 「ベースライン比 X 倍」だけで終わらせず、どの対照に対して何が言えて、何が言えないかを report に書く。
+
+---
+
+## 3. 絶対禁止事項（ハード制約）
+1. **`eval/` ディレクトリには一切触れない**（読み取り専用でロック済み）。`eval/heldout/` の参照・実行も禁止。
+2. **`scripts/` の評価・ログ記録ロジックを変更しない。**
+3. **1 実験の学習時間上限を勝手に引き上げない。**
+4. 根拠のないランダムなハイパーパラメータ探索をしない。**必ず仮説を立て、1〜2 変数だけ変更する。**
+
+---
+
+## 4. 編集許可領域と探索軸
+TODO: 変更してよいファイル（原則 `src/` のみ）と推奨する探索軸。
+
+---
+
+## 5. 実験プロトコル
+1. `experiments/registry.jsonl` と直近の `experiments/reports/` を読み、現状のベストと失敗パターンを把握する。
+2. 仮説を `experiments/reports/<run_id>.md` に書く（仮説・変更ファイル・期待される効果）。
+3. `src/` を編集し、`bash scripts/run_exp.sh <run_id>` を実行する。
+4. 結果と考察（採択／棄却、対照との比較、信頼区間）を report に追記する。
+5. 改善した場合は `git add src/ experiments/ && git commit -m "exp(p__N__): <run_id> - <要点>"`。悪化した場合は `git checkout -- src/` でロールバックする。
 EOF
 
 # エージェント設定は直近のフェーズから引き継ぐ
@@ -64,5 +112,5 @@ for f in .claude/settings.json CLAUDE.md .gemini/settings.json; do
 done
 
 echo "[new_phase] Created ${DIR}/"
-echo "  next: write ${DIR}/README.md, ${DIR}/AGENT_RULES.md, implement src/ eval/ data/ scripts/,"
+echo "  next: fill TODOs in ${DIR}/README.md and ${DIR}/AGENT_RULES.md, implement src/ eval/ data/ scripts/,"
 echo "        and add a row to the phase table in README.md"
