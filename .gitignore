@@ -16,6 +16,11 @@ checkpoints/
 *.bin
 wandb/
 logs/
+**/experiments/*.log
+**/experiments/*_logs/
+
+# Agent (個人用のローカル設定)
+**/.claude/settings.local.json
 
 # OS / IDE
 .DS_Store
