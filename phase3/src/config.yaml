@@ -1,0 +1,37 @@
+# Phase 3 実験設定（エージェント編集可能）
+model:
+  base_model: "Qwen/Qwen2.5-0.5B"
+  dtype: "bfloat16"
+  freeze_backbone: false      # LLM 系モードで true にすると LLM 本体を凍結（mlp_frozen_lm は常に凍結）
+
+bridge:
+  mode: "latent_bridge"       # "latent_bridge" | "text_bridge" | "mlp_bow" | "mlp_frozen_lm"
+  num_frames: 32
+  num_latent_queries: 16      # latent_bridge の潜在トークン数 M
+  encoder_dim: 256
+  encoder_layers: 2
+  num_latent_steps: 4         # LLM 内部での連続思考ステップ数 K（LLM 系モード共通）
+  residual_alpha: 0.7
+  decoder_type: "mlp"         # "mlp" | "conv1d" | "flow"
+  flow_steps: 8
+  mlp_hidden_dim: 1024        # MLP 系モードの隠れ次元
+  bow_dim: 256                # mlp_bow の単語埋め込み次元
+
+training:
+  seed: 42
+  max_minutes: 12.0           # RTX 5080 での 1 実験の学習時間上限（分）
+  epochs: 9                   # LLM 系はこの値で 12 分以内にコサイン減衰を完走する想定
+  batch_size: 16
+  lr: 3.0e-4
+  backbone_lr: 5.0e-5
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  pos_loss_weight: 1.0
+  vel_loss_weight: 5.0
+  acc_loss_weight: 2.0
+  variance_reg_weight: 0.005  # latent_bridge の Collapse 防止
+  log_interval: 25
+
+data:
+  train_path: "data/train.jsonl"
+  max_train_samples: 4000

@@ -7,6 +7,7 @@ LLM の推論・情報伝達を自然言語から切り離し、潜在空間で�
 |---|---|---|---|
 | 1 | [`phase1/`](phase1/README.md) | 潜在推論（Coconut 型）のドリフト検証 | **完了** — `exp_015_depth_indexed_anchors`（タグ `p1-candidate-v1`） |
 | 2 | [`phase2/`](phase2/README.md) | 非言語ブリッジ（モーション・ニュアンス転写） | **完了** — `p2_006_p2003_fullcosine_12ep`（IRR 10.482, M=16, タグ `p2-candidate-v1`） |
+| 3 | [`phase3/`](phase3/README.md) | 言語指示つきニュアンス転写（潜在ブリッジは LLM なし対照より汎化するか） | **Run 0 完了・自律ループ前** |
 
 各フェーズの実験記録は `phaseN/experiments/registry.jsonl` と `phaseN/experiments/reports/` にあります。
 
