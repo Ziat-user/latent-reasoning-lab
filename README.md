@@ -1,4 +1,18 @@
-# Latent Reasoning Lab (Phase 1 Starter)
+# Latent Reasoning Lab
+
+## フェーズ構成
+| Phase | 場所 | 状態 |
+|---|---|---|
+| Phase 1: 潜在推論のドリフト検証 | リポジトリ直下 (`src/`, `eval/`, `experiments/` …) | **完了** — `exp_015_depth_indexed_anchors` (commit `4020178`)。詳細は `experiments/registry.jsonl` / `experiments/reports/` |
+| Phase 2: 非言語ブリッジ | [`phase2/`](phase2/README.md) | 着手前（データ生成・Run 0 未実施） |
+
+- Phase 2 の作業は **必ず `cd phase2` してから** 行う（スクリプト・評価・`git checkout -- src/` はすべて `phase2/` 基準の相対パス）。
+- 仮想環境は直下の `.venv` を共有する。Phase 2 の依存は Phase 1 の部分集合なので追加インストール不要。
+- エージェントも `phase2/` をカレントにして起動する（`phase2/AGENT_RULES.md` / `phase2/.gemini/settings.json` が読まれる）。
+
+---
+
+# Phase 1 (Starter)
 
 LLMの推論を自然言語から分離し、潜在空間内での推論（Coconut型）の優位性とドリフト限界（Representation Drift）を自律エージェントで検証するための実験リポジトリです。
 

@@ -1,0 +1,34 @@
+# Phase 2 実験設定（エージェント編集可能）
+model:
+  base_model: "Qwen/Qwen2.5-0.5B"
+  dtype: "bfloat16"
+  freeze_backbone: false      # trueにするとLLM本体を凍結し射影層+デコーダのみ学習
+
+bridge:
+  mode: "latent_bridge"       # "text_bridge" | "latent_bridge"
+  num_frames: 32
+  num_latent_queries: 16      # 固定長圧縮トークン数 M (ゲート条件: <= 16)
+  encoder_dim: 256
+  encoder_layers: 2
+  num_latent_steps: 4         # LLM内部での連続思考ステップ数 K
+  decoder_type: "mlp"         # "mlp" | "conv1d" | "flow"
+  flow_steps: 8               # decoder_type == "flow" 時のODEステップ数
+
+training:
+  seed: 42
+  max_minutes: 12.0           # RTX 5080での1実験上限時間（分）
+  epochs: 8
+  batch_size: 16
+  lr: 2.0e-4
+  backbone_lr: 3.0e-5
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  pos_loss_weight: 1.0
+  vel_loss_weight: 2.0        # 「間・緩急」を捉えるための速度微分ロス重み
+  acc_loss_weight: 0.5
+  variance_reg_weight: 0.05   # Collapse防止用
+  log_interval: 25
+
+data:
+  train_path: "data/train_motion.jsonl"
+  max_train_samples: 3000
