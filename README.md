@@ -10,6 +10,10 @@ LLM の推論・情報伝達を自然言語から切り離し、潜在空間で�
 
 各フェーズの実験記録は `phaseN/experiments/registry.jsonl` と `phaseN/experiments/reports/` にあります。
 
+**完了後の再検証（2026-12-07）**
+- Phase 1: 公式評価は d=2/4 しか測っていなかった。全深度で測り直すと、Task B（二択、チャンス 0.5）の latent 系は深度を問わずほぼチャンスレベルだった。最終モデル exp_015 は、公式の生成上限 48 トークンで d=16 が 0.00 になる。Task A の改善は頑健。→ [`phase1/experiments/reports/reeval_full_depth.md`](phase1/experiments/reports/reeval_full_depth.md)
+- Phase 2: キャプション版を現行コードで再計測すると、latent との差は 10.48 倍から 5.72 倍に縮む。LLM を使わない MLP の方が latent より 4〜29 倍正確だった。→ [`phase2/experiments/reports/p2_009-012_baselines_numeric_mlp.md`](phase2/experiments/reports/p2_009-012_baselines_numeric_mlp.md)
+
 ## ディレクトリ構成
 ```
 latent-reasoning-lab/
@@ -20,7 +24,7 @@ latent-reasoning-lab/
 │   ├── new_phase.sh     ← 新フェーズの雛形を作る
 │   └── sync_drive.sh    ← データ・チェックポイントを Google Drive と同期
 ├── phase1/              ← 各フェーズは自己完結
-│   ├── README.md / AGENT_RULES.md / .gemini/
+│   ├── README.md / AGENT_RULES.md / CLAUDE.md / .claude/ / .gemini/
 │   ├── src/  eval/  data/  scripts/  experiments/
 │   └── checkpoints/     （git 管理外）
 ├── phase2/
@@ -29,7 +33,9 @@ latent-reasoning-lab/
 
 ## 共通ルール
 - **作業は必ず `cd phaseN` してから行う。** スクリプト・評価・`git checkout -- src/` はすべてフェーズのディレクトリ基準の相対パスです。
-- **エージェントもフェーズのディレクトリをカレントにして起動する。** そのフェーズの `AGENT_RULES.md` と `.gemini/settings.json` が読まれます。
+- **エージェントもフェーズのディレクトリをカレントにして起動する。** そのフェーズの `AGENT_RULES.md` と、エージェントごとの設定が読まれます。
+  - Claude Code: `CLAUDE.md`（`@AGENT_RULES.md` を取り込む）と `.claude/settings.json`。許可するコマンドは Gemini の設定と同じです。加えて `eval/`・`scripts/`・registry の編集、テストセットの読み取り、`chmod`、`git push`、`git reset` を禁止し、Bash のタイムアウトを 30 分に延ばしています。
+  - Gemini CLI: `.gemini/settings.json`（git 管理外）
 - **他フェーズのディレクトリは変更しない。** 完了したフェーズは凍結し、前フェーズの成果を使うときはコピーして持ってきます。
 - **run_id はフェーズ接頭辞を付ける**（`p2_003_...`, `p3_000_...`。Phase 1 は歴史的経緯で `exp_NNN_...`）。
 - **ゲートを通過したコミットにはタグを付ける**（`pN-candidate-vK`）。

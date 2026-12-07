@@ -37,7 +37,9 @@ class BridgeRunner:
     @torch.no_grad()
     def get_vocab_embeddings(self) -> np.ndarray:
         """Text Leakage 検知用に語彙埋め込み行列のサブセット（最大4096語）を返す"""
-        emb = self.model.backbone.get_input_embeddings().weight.detach().float().cpu().numpy()
+        if self.model.backbone is None:  # mlp_direct: LLM なし（潜在も無いので健全性検査は素通り）
+            return np.zeros((1, 1), dtype=np.float32)
+        emb =self.model.backbone.get_input_embeddings().weight.detach().float().cpu().numpy()
         if len(emb) > 4096:
             idx = np.linspace(0, len(emb) - 1, 4096, dtype=int)
             return emb[idx]

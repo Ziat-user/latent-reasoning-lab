@@ -52,7 +52,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="src/config.yaml")
     parser.add_argument("--run_id", type=str, required=True)
-    parser.add_argument("--mode", type=str, default=None, choices=["text_bridge", "latent_bridge"])
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default=None,
+        choices=["text_bridge", "text_numeric_bridge", "latent_bridge", "mlp_direct"],
+    )
+    parser.add_argument("--epochs", type=int, default=None, help="config の training.epochs を上書き")
     parser.add_argument("--out_dir", type=str, default="checkpoints")
     args = parser.parse_args()
 
@@ -61,6 +67,8 @@ def main():
 
     if args.mode is not None:
         cfg["bridge"]["mode"] = args.mode
+    if args.epochs is not None:
+        cfg["training"]["epochs"] = args.epochs
 
     tcfg = cfg["training"]
     random.seed(tcfg["seed"])
