@@ -11,22 +11,23 @@ bridge:
   encoder_dim: 256
   encoder_layers: 2
   num_latent_steps: 4         # LLM内部での連続思考ステップ数 K
+  residual_alpha: 0.7         # 潜在ステップの残差減衰重み
   decoder_type: "mlp"         # "mlp" | "conv1d" | "flow"
   flow_steps: 8               # decoder_type == "flow" 時のODEステップ数
 
 training:
   seed: 42
   max_minutes: 12.0           # RTX 5080での1実験上限時間（分）
-  epochs: 8
+  epochs: 20
   batch_size: 16
-  lr: 2.0e-4
-  backbone_lr: 3.0e-5
+  lr: 3.0e-4
+  backbone_lr: 5.0e-5
   weight_decay: 0.01
   max_grad_norm: 1.0
   pos_loss_weight: 1.0
-  vel_loss_weight: 2.0        # 「間・緩急」を捉えるための速度微分ロス重み
-  acc_loss_weight: 0.5
-  variance_reg_weight: 0.05   # Collapse防止用
+  vel_loss_weight: 5.0        # 「間・緩急」を捉えるための速度微分ロス重み
+  acc_loss_weight: 2.0
+  variance_reg_weight: 0.005  # Collapse防止用（コサイン多様性＋分散下限）
   log_interval: 25
 
 data:

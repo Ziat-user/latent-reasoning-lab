@@ -18,6 +18,17 @@ from src.encoder import MotionPerceiverEncoder
 SPECIAL_TOKENS = ["<bom>", "<eom>", "<bot>", "<eot>"]
 
 
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        norm = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return x * norm * self.weight
+
+
 class LatentBridgeModel(nn.Module):
     def __init__(self, cfg: Dict):
         super().__init__()
@@ -28,11 +39,12 @@ class LatentBridgeModel(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "left"
         self.tokenizer.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
 
         self.backbone = AutoModelForCausalLM.from_pretrained(
             model_name,
-            torch_dtype=dtype,
+            dtype=dtype,
             trust_remote_code=True,
         )
         self.backbone.resize_token_embeddings(len(self.tokenizer))
@@ -47,6 +59,17 @@ class LatentBridgeModel(nn.Module):
         self.num_latent_queries = int(bcfg.get("num_latent_queries", 16))
         self.num_latent_steps = int(bcfg.get("num_latent_steps", 4))
         self.decoder_type = bcfg.get("decoder_type", "mlp")
+        self.residual_alpha = float(bcfg.get("residual_alpha", 0.7))
+
+        embed_rms = (
+            self.backbone.get_input_embeddings()
+            .weight.detach()
+            .float()
+            .pow(2)
+            .mean()
+            .sqrt()
+            .item()
+        )
 
         self.motion_encoder = MotionPerceiverEncoder(
             out_dim=hidden_size,
@@ -54,7 +77,16 @@ class LatentBridgeModel(nn.Module):
             enc_dim=int(bcfg.get("encoder_dim", 256)),
             num_layers=int(bcfg.get("encoder_layers", 2)),
         )
-        self.step_norm = nn.LayerNorm(hidden_size)
+        self.bridge_norm = RMSNorm(hidden_size)
+        self.bridge_scale = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
+        self.step_norm = RMSNorm(hidden_size)
+        self.step_scale = nn.Parameter(torch.tensor(embed_rms, dtype=torch.float32))
+        self.readout_proj = nn.Sequential(
+            nn.LayerNorm(hidden_size * 3),
+            nn.Linear(hidden_size * 3, hidden_size),
+            nn.GELU(),
+            nn.Linear(hidden_size, hidden_size),
+        )
         self.motion_decoder = ContinuousMotionDecoder(
             in_dim=hidden_size,
             num_frames=int(bcfg.get("num_frames", 32)),
@@ -74,6 +106,7 @@ class LatentBridgeModel(nn.Module):
         device = ref_traj.device
         dtype = next(self.backbone.parameters()).dtype
         embed_layer = self.backbone.get_input_embeddings()
+        bsz = ref_traj.shape[0]
 
         if self.mode == "text_bridge":
             full_texts = [f"Reference nuance: {cap}. {pr}" for cap, pr in zip(captions, prompts)]
@@ -83,35 +116,60 @@ class LatentBridgeModel(nn.Module):
             bridge_latents = None
         else:
             # 非言語ブリッジ: テキストキャプションは一切使わず ref_traj を直接エンコード
-            bridge_latents = self.motion_encoder(ref_traj.float()).to(dtype)  # [B, M, D]
+            raw_latents = self.motion_encoder(ref_traj.float())  # [B, M, D]
+            bridge_latents = (self.bridge_norm(raw_latents) * self.bridge_scale).to(dtype)
             toks = self.tokenizer(prompts, return_tensors="pt", padding=True, truncation=True).to(device)
             prompt_embeds = embed_layer(toks.input_ids)
-            inputs_embeds = torch.cat([bridge_latents, prompt_embeds], dim=1)
-            prefix_mask = torch.ones((ref_traj.shape[0], self.num_latent_queries), dtype=toks.attention_mask.dtype, device=device)
-            attn_mask = torch.cat([prefix_mask, toks.attention_mask], dim=1)
+            # 左パディング済みプロンプトの後にブリッジ潜在列を配置し、因果注意で条件を参照可能にする
+            inputs_embeds = torch.cat([prompt_embeds, bridge_latents], dim=1)
+            bridge_mask = torch.ones((bsz, self.num_latent_queries), dtype=toks.attention_mask.dtype, device=device)
+            attn_mask = torch.cat([toks.attention_mask, bridge_mask], dim=1)
 
-        # LLM バックボーン + K ステップの連続潜在思考
-        cur_embeds = inputs_embeds
-        cur_mask = attn_mask
+        # LLM バックボーン (backbone.model + KVキャッシュでlm_head回避・高速化) + K ステップの連続潜在思考
         steps = self.num_latent_steps if self.mode == "latent_bridge" else 1
+        cur_mask = attn_mask
+        ones_col = torch.ones((bsz, 1), dtype=cur_mask.dtype, device=device)
 
-        final_h = None
-        for _ in range(steps):
-            out = self.backbone(
-                inputs_embeds=cur_embeds,
+        out = self.backbone.model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=cur_mask,
+            use_cache=True,
+        )
+        cache = out.past_key_values
+        prefill_hidden = out.last_hidden_state
+        if self.mode == "latent_bridge":
+            bridge_out_mean = prefill_hidden[:, -self.num_latent_queries :, :].float().mean(dim=1)
+        else:
+            bridge_out_mean = prefill_hidden[:, -1, :].float()
+
+        h_t = prefill_hidden[:, -1:, :]
+        prev_e = inputs_embeds[:, -1:, :]
+        thought_states: List[torch.Tensor] = [h_t.squeeze(1).float()]
+
+        for step in range(steps - 1):
+            z = self.step_norm(h_t.float()) * self.step_scale
+            next_e = (self.residual_alpha * z + (1.0 - self.residual_alpha) * prev_e.float()).to(dtype)
+            prev_e = next_e
+            cur_mask = torch.cat([cur_mask, ones_col], dim=1)
+            out = self.backbone.model(
+                inputs_embeds=next_e,
                 attention_mask=cur_mask,
-                output_hidden_states=True,
-                use_cache=False,
+                past_key_values=cache,
+                use_cache=True,
             )
-            h_last = out.hidden_states[-1][:, -1:, :]
-            final_h = h_last.squeeze(1)
-            if steps > 1:
-                next_e = self.step_norm(h_last.float()).to(dtype)
-                cur_embeds = torch.cat([cur_embeds, next_e], dim=1)
-                one_mask = torch.ones((cur_mask.shape[0], 1), dtype=cur_mask.dtype, device=device)
-                cur_mask = torch.cat([cur_mask, one_mask], dim=1)
+            cache = out.past_key_values
+            h_t = out.last_hidden_state[:, -1:, :]
+            thought_states.append(h_t.squeeze(1).float())
 
-        final_h_f32 = final_h.float()
+        h_last_f32 = thought_states[-1]
+        h_thought_mean = torch.stack(thought_states, dim=1).mean(dim=1)
+        if self.mode == "latent_bridge":
+            final_h_f32 = h_last_f32 + self.readout_proj(
+                torch.cat([bridge_out_mean, h_thought_mean, h_last_f32], dim=-1)
+            )
+        else:
+            final_h_f32 = h_last_f32
+
         t_start_f32 = target_start.float()
         t_goal_f32 = target_goal.float()
 
