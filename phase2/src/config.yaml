@@ -18,7 +18,7 @@ bridge:
 training:
   seed: 42
   max_minutes: 12.0           # RTX 5080での1実験上限時間（分）
-  epochs: 20
+  epochs: 12
   batch_size: 16
   lr: 3.0e-4
   backbone_lr: 5.0e-5
