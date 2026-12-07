@@ -1,7 +1,11 @@
+# 全フェーズ共通の依存定義（リポジトリ直下の .venv 1 つを全フェーズで共有する）。
+# 各フェーズのコードは phaseN/src/ にあり、いずれも top-level パッケージ名が `src` のため
+# パッケージとしてはインストールしない（packages = []）。実行は `cd phaseN && python3 -m src.train`。
+# 新しいフェーズで依存が増えたらここに追記する。
 [project]
 name = "latent-reasoning-lab"
-version = "0.1.0"
-description = "Phase 1 starter repository for Latent CoT drift verification"
+version = "0.2.0"
+description = "Multi-phase latent reasoning research lab (shared environment)"
 requires-python = ">=3.11"
 dependencies = [
     "transformers>=4.49.0",
@@ -18,5 +22,5 @@ dependencies = [
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools.packages.find]
-include = ["src*"]
+[tool.setuptools]
+packages = []

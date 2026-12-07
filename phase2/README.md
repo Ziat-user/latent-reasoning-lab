@@ -19,10 +19,8 @@
 # 0. 作業ディレクトリは常に phase2/（以下のパスはすべて phase2/ 基準）
 cd phase2
 
-# 1. 仮想環境: リポジトリ直下の .venv を共有（依存は Phase 1 の部分集合なので追加インストール不要）
+# 1. 仮想環境: リポジトリ直下の共有 .venv を使う（構築手順は直下 README.md を参照）
 source ../.venv/bin/activate
-# ※ `uv pip install -e .` は不要。両フェーズとも top-level パッケージ名が `src` のため、
-#    `python3 -m src.train` はカレントディレクトリの src/ が優先される。
 
 # 2. データ生成 & eval/ の読み取り専用ロック
 bash scripts/setup_data.sh

@@ -1,70 +1,65 @@
 # Latent Reasoning Lab
 
-## フェーズ構成
-| Phase | 場所 | 状態 |
-|---|---|---|
-| Phase 1: 潜在推論のドリフト検証 | リポジトリ直下 (`src/`, `eval/`, `experiments/` …) | **完了** — `exp_015_depth_indexed_anchors` (commit `4020178`)。詳細は `experiments/registry.jsonl` / `experiments/reports/` |
-| Phase 2: 非言語ブリッジ | [`phase2/`](phase2/README.md) | 着手前（データ生成・Run 0 未実施） |
+LLM の推論・情報伝達を自然言語から切り離し、潜在空間で行うことの優位性と限界を、フェーズごとに自律研究エージェントで検証するリポジトリです。
 
-- Phase 2 の作業は **必ず `cd phase2` してから** 行う（スクリプト・評価・`git checkout -- src/` はすべて `phase2/` 基準の相対パス）。
-- 仮想環境は直下の `.venv` を共有する。Phase 2 の依存は Phase 1 の部分集合なので追加インストール不要。
-- エージェントも `phase2/` をカレントにして起動する（`phase2/AGENT_RULES.md` / `phase2/.gemini/settings.json` が読まれる）。
+## フェーズ一覧
+| Phase | ディレクトリ | テーマ | 状態 |
+|---|---|---|---|
+| 1 | [`phase1/`](phase1/README.md) | 潜在推論（Coconut 型）のドリフト検証 | **完了** — `exp_015_depth_indexed_anchors`（タグ `p1-candidate-v1`） |
+| 2 | [`phase2/`](phase2/README.md) | 非言語ブリッジ（モーション・ニュアンス転写） | **完了** — `p2_006_p2003_fullcosine_12ep`（IRR 10.482, M=16, タグ `p2-candidate-v1`） |
 
----
+各フェーズの実験記録は `phaseN/experiments/registry.jsonl` と `phaseN/experiments/reports/` にあります。
 
-# Phase 1 (Starter)
+## ディレクトリ構成
+```
+latent-reasoning-lab/
+├── README.md            ← このファイル（フェーズ一覧・共通ルール）
+├── pyproject.toml       ← 全フェーズ共通の依存定義
+├── .venv/               ← 全フェーズ共通の仮想環境（git 管理外）
+├── scripts/
+│   ├── new_phase.sh     ← 新フェーズの雛形を作る
+│   └── sync_drive.sh    ← データ・チェックポイントを Google Drive と同期
+├── phase1/              ← 各フェーズは自己完結
+│   ├── README.md / AGENT_RULES.md / .gemini/
+│   ├── src/  eval/  data/  scripts/  experiments/
+│   └── checkpoints/     （git 管理外）
+├── phase2/
+└── phaseN/ ...
+```
 
-LLMの推論を自然言語から分離し、潜在空間内での推論（Coconut型）の優位性とドリフト限界（Representation Drift）を自律エージェントで検証するための実験リポジトリです。
+## 共通ルール
+- **作業は必ず `cd phaseN` してから行う。** スクリプト・評価・`git checkout -- src/` はすべてフェーズのディレクトリ基準の相対パスです。
+- **エージェントもフェーズのディレクトリをカレントにして起動する。** そのフェーズの `AGENT_RULES.md` と `.gemini/settings.json` が読まれます。
+- **他フェーズのディレクトリは変更しない。** 完了したフェーズは凍結し、前フェーズの成果を使うときはコピーして持ってきます。
+- **run_id はフェーズ接頭辞を付ける**（`p2_003_...`, `p3_000_...`。Phase 1 は歴史的経緯で `exp_NNN_...`）。
+- **ゲートを通過したコミットにはタグを付ける**（`pN-candidate-vK`）。
+- コミットメッセージにはフェーズを入れる（例: `exp(p3): p3_004_... - rejected (...)`）。
+- 各フェーズの `src/` はいずれもパッケージ名 `src` なので、`pip install -e` でパッケージとしては入れません。`python3 -m src.train` を実行すると、カレントディレクトリの `src/` が使われます。
 
-## 想定環境
-- **ローカル（自律実験の主戦場）**: WSL2 / Ubuntu + RTX 5080 (VRAM 16GB, Blackwell / CUDA 12.8)
-- **リモート（スケール検証）**: Google Colab Pro (A100 / L4 等) + Google Drive
-- **管理**: Git (コード・設定・ログ) + `rclone` (大容量データ・チェックポイント)
-
----
-
-## 立ち上げ 4 ステップ (WSL2)
-
-### 1. 環境構築 (`uv` 推奨)
+## 環境構築（初回のみ・WSL2 / RTX 5080）
 ```bash
-# uv 未導入の場合
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# 仮想環境作成 & 依存関係インストール
+curl -LsSf https://astral.sh/uv/install.sh | sh     # uv 未導入の場合
 uv venv --python 3.11
 source .venv/bin/activate
-
-# RTX 5080 (Blackwell) 向けに PyTorch (CUDA 12.8) を導入
 uv pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128
-uv pip install -e .
+uv pip install -e .        # 共通依存のみが入る（パッケージは入らない）
 ```
 *(※PyTorch 2.7+ 安定版が CUDA 12.8 をサポートしている場合は `--pre` なしでインストールしてください)*
 
-### 2. データ生成と評価ハーネスのロック
+新しいフェーズで依存が増えたら、直下の `pyproject.toml` に追記して `uv pip install -e .` を再実行します。
+
+## 新しいフェーズの始め方
 ```bash
-bash scripts/setup_data.sh
+bash scripts/new_phase.sh 3 "フェーズ名"
 ```
-これにより `data/` 配下に学習用データ、`eval/test_sets/` に固定テストセットが生成され、`eval/` ディレクトリが読み取り専用（`chmod -R a-w eval/`）にロックされます。
+1. `phase3/README.md`（目的・タスク・手順）と `phase3/AGENT_RULES.md`（禁止事項・ゲート条件・ループ手順）を書きます。
+2. `src/` `eval/` `data/` `scripts/`（`setup_data.sh`, `run_exp.sh`）を実装します。前フェーズのものを流用する場合はコピーしてください。
+3. 上のフェーズ一覧に 1 行追加します。
+4. `cd phase3` → `setup_data.sh` → Run 0（ベースライン）→ エージェント起動、の順に進めます。
 
-### 3. ベースライン計測 (Run 0)
-最初に「テキストCoT」と「素のCoconut（ドリフト対策なし）」の2つを計測し、`experiments/registry.jsonl` に基準スコアを刻みます。
+## 大容量ファイルの同期（Google Drive / rclone）
 ```bash
-# Run 0a: テキストCoTベースライン
-bash scripts/run_exp.sh exp_000_text_cot --mode text_cot
-
-# Run 0b: 素のCoconutベースライン
-bash scripts/run_exp.sh exp_001_coconut_vanilla --mode coconut
+bash scripts/sync_drive.sh phase2 push    # phase2/ の data, test_sets, checkpoints を送る
+bash scripts/sync_drive.sh phase2 pull
 ```
-
-### 4. エージェント起動
-コーディングエージェント（Claude Code / Codex / Cursor 等）に `AGENT_RULES.md` を読み込ませ、自律ループを開始します。
-
-```text
-AGENT_RULES.md を熟読し、experiments/registry.jsonl のベースラインを超えるまで
-src/ の改変と `bash scripts/run_exp.sh <run_id>` の実行を繰り返してください。
-```
-
----
-
-## Colab への昇格テスト
-Phase 1 ゲート条件を超えたコミットにタグを打ち（例: `git tag p1-candidate-v1 && git push --tags`）、`colab/scaleup_runner.ipynb` を Google Colab 上で開いて該当タグを指定し、3B/7B モデルでの再現検証を行います。
+Drive 側は `gdrive:latent-reasoning-lab/<phaseN>/` 以下にフェーズ別に置かれます。

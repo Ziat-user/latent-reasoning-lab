@@ -13,7 +13,8 @@ echo "=== [run_exp] Starting ${RUN_ID} ==="
 
 python3 -m src.train --run_id "${RUN_ID}" "$@"
 
-RESULT_JSON=$(python3 eval/eval.py --run_id "${RUN_ID}" --ckpt_dir "checkpoints/${RUN_ID}" --max_samples 100)
+# -m で実行する（`python3 eval/eval.py` だと `import eval.*` が eval.py 自身に解決されて失敗する）
+RESULT_JSON=$(python3 -m eval.eval --run_id "${RUN_ID}" --ckpt_dir "checkpoints/${RUN_ID}" --max_samples 100)
 
 mkdir -p experiments
 echo "${RESULT_JSON}" >> experiments/registry.jsonl
