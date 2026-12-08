@@ -18,7 +18,7 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 4. `collapse_detected: false` かつ `text_leakage_detected: false`。
 5. `iid` の誤差が、LLM なし対照の最小誤差の 1.5 倍以内（汎化のために基本性能を捨てていない）。
 
-**ゲートの分母は 3 seed の対照で固定する。** `llm_advantage` の分母は registry 中の LLM なし対照の最小誤差である。Run 0 の対照は seed 42 の 1 回だけなので、ゲート判定の前に対照（`mlp_bow`, `mlp_frozen_lm`, `text_bridge`）を seed 1/2/3 で測る（人間が `bash scripts/run_controls.sh <開始番号>` で実行するか、`run_exp.sh` を 1 本ずつ実行する）。共通部品を変えたときも測り直す。
+**ゲートの分母は 3 seed 対照の平均スナップショットで固定する。** `bash scripts/run_controls.sh <開始番号>` で LLM なし対照（`mlp_bow`, `mlp_frozen_lm`）と `text_bridge` を seed 1/2/3 で計測すると、LLM なし 2 種の 3 seed 平均のうち小さい方が `experiments/baseline_errors.json` に書き出される。`eval/eval_p3.py`（`--split val`）はこのスナップショットを `llm_advantage` と `iid` 条件の分母として使い、未作成時のみ `registry.jsonl` 全履歴の最小値にフォールバックする（取得元は出力の `baseline_source` に記録される）。共通部品を変えたときも `run_controls.sh` で測り直してスナップショットを更新する。`--split heldout` では `heldout_results.jsonl` の LLM なし対照のモード別平均の最小値を分母にする。
 
 **否定的な結果も成果である。** 対照を正しく強くしたうえで `latent_bridge` が勝てないなら、そう結論して report に書く。勝てる方向に評価や対照を歪めてはならない。
 
@@ -26,7 +26,8 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 - `subsets.<分割>.combined_error` とその `combined_ci95`
 - `edit_capture`（1 に近いほど指示による変化を再現できている。0 以下は「指示を無視した方がまし」）
 - `llm_advantage`（LLM 系モードのみ）
-- `subsets.<分割>.per_op`: 操作ごとの誤差と `edit_capture`。どの操作で負けているかを report に書く
+- `subsets.<分割>.per_op`: 操作ごとのサンプル数 `n`・誤差・`combined_ci95`・`edit_capture`。どの操作で負けているかを report に書く（操作ごとの `n` は小さいため、点推定だけで断定せず `n` と `combined_ci95` を併記する）
+- `baseline_source`: 分母の取得元（`experiments/baseline_errors.json` / `registry_min` / `heldout_mode_mean_min`）
 - `gate_checks`: 1 seed でのゲート条件ごとの判定（`para_advantage` / `comp_not_worse` / `iid_within_ratio` / `healthy`）
 - `gate_candidate_single_seed`（`gate_checks` がすべて true。1 seed での目安で、最終判定は上記 3 の 3 seed）
 - `train_meta`: 学習のエポック数・optimizer ステップ数・時間・最終損失
@@ -60,7 +61,7 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 変更してよいのは `src/` のみ（`src/bridge_model.py`, `src/encoder.py`, `src/decoder.py`, `src/train.py`, `src/inference.py`, `src/config.yaml`）。
 
 **対照（`mlp_bow`, `mlp_frozen_lm`, `text_bridge`）の扱い**
-- 共通部品（デコーダ、運動学特徴、損失）を変えたら、対照も同じ run_id 系列で測り直す（例: `p3_010_mlp_bow_rerun`）。`llm_advantage` は registry 中の LLM なし対照の**最小**誤差を基準にするので、対照の再計測は自分に不利な方向にしか働かない。それで正しい。
+- 共通部品（デコーダ、運動学特徴、損失）を変えたら、対照も 3 seed で測り直して `experiments/baseline_errors.json` を更新する（`bash scripts/run_controls.sh <開始番号>`）。共通部品を変えたのに対照を測り直さず比較してはならない。
 - 対照側のモデルを意図的に弱める変更は禁止。
 
 **推奨される探索軸（latent_bridge）**
@@ -93,7 +94,7 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 **自律ループ開始前の準備（Issue #3。この順に済ませる）**
 1. **Run 0 の再計測。** Issue #3 の修正（weight decay の対象、使われないエンコーダの削除、特殊トークンの削除、float での正則化）で共通部品が変わったので、Run 0 の値はそのまま比較に使わない。対照を 3 seed で測り（1 章）、`latent_bridge` も seed 1/2/3 で測り直す。
 2. **崩壊の診断。** Run 0 では seed 42 で崩壊し、seed 1 では崩壊しなかった。4 章の診断用の設定を **1 つずつ** 変え（`encoder_lr` → `bridge_scale_init` → `ref_only_warmup_epochs` → `variance_reg_weight`）、3 seed で崩壊の有無と `health_stats` を比べる。どの設定が効くかを report にまとめてから、統合位置や読み出しなどの構造の探索に進む。
-3. **iid の基本性能の確認。** Run 0 の `latent_bridge` の iid 誤差（seed 1 で 0.00221）は、Phase 2 の指示なし転写（0.000494）の 4.5 倍悪い。原因が指示条件付けなのか、9 エポックという学習予算なのかを切り分ける（例: `ref_only_warmup_epochs` をエポック数と同じにすると指示なし転写になり、Phase 2 と比べられる）。iid がゲート条件 5 を満たせないうちは、para / comp の改善を主張しない。
+3. **iid の基本性能の確認。** Run 0 の `latent_bridge` の iid 誤差（seed 1 で 0.00221）は、Phase 2 の指示なし転写（0.000494）より大幅に悪い。原因が指示条件付けなのか、9 エポックという学習予算なのかを切り分ける（例: `ref_only_warmup_epochs` をエポック数と同じにすると指示なし転写になり、指示条件付けの影響を切り分けられる。ただしデータ分布が Phase 2 と異なるため直接比較はしない）。iid がゲート条件 5 を満たせないうちは、para / comp の改善を主張しない。
 
 **各実験の手順**
 1. `experiments/registry.jsonl` と直近の `experiments/reports/` を読み、現状のベストと失敗パターンを把握する。

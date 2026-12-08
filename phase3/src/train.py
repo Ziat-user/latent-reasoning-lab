@@ -67,9 +67,10 @@ def build_param_groups(model: torch.nn.Module, tcfg: Dict) -> List[Dict]:
     - その他           : lr
     no_decay_1d が true なら、1 次元以下のパラメータ（スカラーの bridge_scale / step_scale、Norm の重み、bias）は減衰しない。"""
     lr = float(tcfg["lr"])
+    encoder_lr = tcfg.get("encoder_lr")
     lrs = {
         "backbone": float(tcfg["backbone_lr"]),
-        "encoder": float(tcfg.get("encoder_lr") or lr),
+        "encoder": lr if encoder_lr is None else float(encoder_lr),
         "other": lr,
     }
     wd = float(tcfg["weight_decay"])
@@ -212,7 +213,7 @@ def main():
                 "reg_loss": round(ep_reg / ep_n, 7),
                 "ref_only_warmup": warm,
             }
-            if getattr(model, "bridge_scale", None) is not None:
+            if model.mode == "latent_bridge" and getattr(model, "bridge_scale", None) is not None:
                 rec["bridge_scale"] = round(float(model.bridge_scale.detach()), 5)
             loss_history.append(rec)
         if status != "SUCCESS":

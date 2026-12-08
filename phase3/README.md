@@ -53,12 +53,16 @@ bash scripts/run_run0.sh            # Run 0: 4 つの対照をすべて計測（
 ```
 Run 0 が完了したら、コーディングエージェントを `phase3/` をカレントにして起動し、`AGENT_RULES.md` に従って自律ループを開始する。
 
-自律ループの前に、対照を 3 seed で測り直す（Issue #3。ゲートの分母を単一 seed で決めないため）。
+自律ループの前に、対照を 3 seed で測り直し、3 seed 平均の基準スナップショット（`experiments/baseline_errors.json`）を固定する（Issue #3）。
 ```bash
 bash scripts/run_controls.sh 5      # mlp_bow / mlp_frozen_lm / text_bridge を seed 1/2/3 で（p3_005〜p3_013）
 ```
 
-フェーズ終了時は、人間が本番テストを 1 回だけ実行する（再実行の条件は `AGENT_RULES.md` 7 章）。対照を先に、最終候補（3 seed）を後に並べる。
+フェーズ終了時は、人間が本番テストを 1 回だけ実行する（再実行の条件は `AGENT_RULES.md` 7 章）。3 seed 対照を先に、最終候補（3 seed）を後に並べる。
 ```bash
-bash scripts/final_test.sh p3_000_mlp_bow p3_001_mlp_frozen_lm p3_002_text_bridge <最終候補 3 seed の run_id ...>
+bash scripts/final_test.sh \
+  p3_005_mlp_bow_s1 p3_006_mlp_bow_s2 p3_007_mlp_bow_s3 \
+  p3_008_mlp_frozen_lm_s1 p3_009_mlp_frozen_lm_s2 p3_010_mlp_frozen_lm_s3 \
+  p3_011_text_bridge_s1 p3_012_text_bridge_s2 p3_013_text_bridge_s3 \
+  <最終候補 3 seed の run_id ...>
 ```

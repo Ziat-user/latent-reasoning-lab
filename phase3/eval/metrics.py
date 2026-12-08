@@ -31,26 +31,39 @@ def per_sample_errors(preds: np.ndarray, targets: np.ndarray) -> Dict[str, np.nd
     return {"pos": pos, "vel": vel, "dtw": dtw, "combined": pos + 10.0 * vel + 0.1 * dtw}
 
 
-def evaluate_trajectories(preds: np.ndarray, targets: np.ndarray) -> Dict[str, float]:
-    """preds, targets: [N, T, 2]。combined_error の 95% 信頼区間（ブートストラップ）も返す。
-    pos/vel/combined の平均は Phase 2 の定義（全要素平均）と一致する（各サンプルの要素数が同じため）。"""
-    e = per_sample_errors(preds, targets)
+def bootstrap_ci95(values: np.ndarray, n_boot: int = 1000, seed: int = 0) -> list:
+    """1 次元配列の平均に対するブートストラップ 95% 信頼区間を返す。"""
+    if len(values) == 0:
+        return [None, None]
+    if len(values) == 1:
+        v = round(float(values[0]), 7)
+        return [v, v]
+    rng = np.random.default_rng(seed)
+    boots = [values[rng.integers(0, len(values), len(values))].mean() for _ in range(n_boot)]
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return [round(float(lo), 7), round(float(hi), 7)]
+
+
+def summarize_sample_errors(e: Dict[str, np.ndarray]) -> Dict[str, float]:
+    """per_sample_errors の出力を集約し、combined_error の 95% 信頼区間を付けて返す。"""
     pos_mse = float(e["pos"].mean())
     vel_mse = float(e["vel"].mean())
     mean_dtw = float(e["dtw"].mean())
     per = e["combined"]
     combined = float(per.mean())
-
-    rng = np.random.default_rng(0)
-    boots = [per[rng.integers(0, len(per), len(per))].mean() for _ in range(1000)]
-    lo, hi = np.percentile(boots, [2.5, 97.5])
     return {
         "pos_mse": round(pos_mse, 7),
         "vel_mse": round(vel_mse, 7),
         "dtw_distance": round(mean_dtw, 6),
         "combined_error": round(combined, 7),
-        "combined_ci95": [round(float(lo), 7), round(float(hi), 7)],
+        "combined_ci95": bootstrap_ci95(per),
     }
+
+
+def evaluate_trajectories(preds: np.ndarray, targets: np.ndarray) -> Dict[str, float]:
+    """preds, targets: [N, T, 2]。combined_error の 95% 信頼区間（ブートストラップ）も返す。
+    pos/vel/combined の平均は Phase 2 の定義（全要素平均）と一致する（各サンプルの要素数が同じため）。"""
+    return summarize_sample_errors(per_sample_errors(preds, targets))
 
 
 def check_bridge_health(latents: Optional[np.ndarray], vocab_embs: Optional[np.ndarray]) -> Dict:
