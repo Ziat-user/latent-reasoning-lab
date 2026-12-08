@@ -12,6 +12,14 @@ Phase 3 統一評価ハーネス（読み取り専用にロックして運用す
   - no_edit_error: 指示を無視して元のニュアンスをそのまま転写した場合の誤差（参照値）
   - edit_capture: 1 - combined_error / no_edit_error（指示による変化をどれだけ再現できたか。1 が完全）
   - llm_advantage: 同じ split で記録済みの LLM なし対照の最小誤差 / この run の誤差（LLM 系モードのみ）
+  - per_op: 操作ごとの内訳（2 操作のサンプルは両方の操作に数える。操作なしは "none"）
+
+gate_checks に 1 seed でのゲート条件（AGENT_RULES.md 1 章）の判定を個別に出す。
+  - para: llm_advantage >= 1.5（主ゲート）
+  - comp: llm_advantage >= 1.0（副条件: LLM なし対照に負けない）
+  - iid : combined_error <= LLM なし対照の最小誤差 x 1.5（基本性能を捨てていない）
+  - 健全性: collapse / text leakage なし
+train_meta に学習のステップ数・時間・最終損失を出す（学習予算の比較用）。
 
 --split val     : eval/val_sets/ を使う。記録先は experiments/registry.jsonl（エージェントの実験ループ用）
 --split heldout : eval/heldout/ を使う。記録先は experiments/heldout_results.jsonl（フェーズ終了時に人間が実行）
@@ -29,7 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from eval.metrics import check_bridge_health, evaluate_trajectories  # noqa: E402
+from eval.metrics import check_bridge_health, evaluate_trajectories, per_sample_errors  # noqa: E402
 from src.inference import BridgeRunner  # noqa: E402
 
 SUBSETS = ["iid", "para", "comp"]
@@ -37,7 +45,9 @@ SPLIT_DIRS = {"val": "eval/val_sets", "heldout": "eval/heldout"}
 RESULT_FILES = {"val": "experiments/registry.jsonl", "heldout": "experiments/heldout_results.jsonl"}
 NO_LLM_MODES = {"mlp_bow", "mlp_frozen_lm"}
 LLM_MODES = {"text_bridge", "latent_bridge"}
-GATE_ADVANTAGE = 1.5
+GATE_ADVANTAGE = 1.5  # para（主ゲート）
+GATE_ADVANTAGE_COMP = 1.0  # comp（副条件）
+GATE_IID_RATIO = 1.5  # iid の誤差は LLM なし対照の最小誤差のこの倍率以内
 
 
 def best_no_llm_errors(path: Path) -> Dict[str, Optional[float]]:
@@ -56,6 +66,40 @@ def best_no_llm_errors(path: Path) -> Dict[str, Optional[float]]:
             if err is not None and (best[s] is None or err < best[s]):
                 best[s] = err
     return best
+
+
+def per_op_breakdown(preds: np.ndarray, targets: np.ndarray, no_edit: np.ndarray, samples) -> Dict[str, Dict]:
+    err = per_sample_errors(preds, targets)["combined"]
+    ref = per_sample_errors(no_edit, targets)["combined"]
+    groups: Dict[str, list] = {}
+    for i, x in enumerate(samples):
+        for op in x.get("ops") or ["none"]:
+            groups.setdefault(op, []).append(i)
+    out = {}
+    for op in sorted(groups):
+        idx = np.asarray(groups[op])
+        e, r = float(err[idx].mean()), float(ref[idx].mean())
+        out[op] = {
+            "n": int(len(idx)),
+            "combined_error": round(e, 7),
+            "no_edit_error": round(r, 7),
+            "edit_capture": round(1.0 - e / r, 4) if r > 0 else None,
+        }
+    return out
+
+
+def load_train_meta(ckpt_dir: Path) -> Optional[Dict]:
+    path = ckpt_dir / "meta.json"
+    if not path.exists():
+        return None
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    hist = meta.get("loss_history") or []
+    return {
+        "epochs": meta.get("epochs"),
+        "global_step": meta.get("global_step"),
+        "elapsed_sec": meta.get("elapsed_sec"),
+        "final_task_loss": hist[-1]["task_loss"] if hist else None,
+    }
 
 
 def main():
@@ -99,6 +143,7 @@ def main():
         else:
             m["llm_advantage"] = None
         m["num_evaluated"] = len(samples)
+        m["per_op"] = per_op_breakdown(preds_arr, targets, no_edit, samples)
         subsets[s] = m
 
     latents_arr = np.concatenate(all_latents, axis=0) if all_latents else None
@@ -106,15 +151,18 @@ def main():
 
     adv_para = subsets["para"]["llm_advantage"]
     adv_comp = subsets["comp"]["llm_advantage"]
-    gate_candidate = bool(
-        runner.mode in LLM_MODES
-        and adv_para is not None
-        and adv_comp is not None
-        and adv_para >= GATE_ADVANTAGE
-        and adv_comp >= GATE_ADVANTAGE
-        and not health["collapse_detected"]
-        and not health["text_leakage_detected"]
-    )
+    best_iid = best_no_llm["iid"]
+    gate_checks = None
+    gate_candidate = False
+    if runner.mode in LLM_MODES:
+        gate_checks = {
+            "para_advantage": adv_para is not None and adv_para >= GATE_ADVANTAGE,
+            "comp_not_worse": adv_comp is not None and adv_comp >= GATE_ADVANTAGE_COMP,
+            "iid_within_ratio": best_iid is not None
+            and subsets["iid"]["combined_error"] <= best_iid * GATE_IID_RATIO,
+            "healthy": not health["collapse_detected"] and not health["text_leakage_detected"],
+        }
+        gate_candidate = all(gate_checks.values())
 
     output = {
         "run_id": args.run_id,
@@ -129,7 +177,9 @@ def main():
         "mean_combined_error": round(float(np.mean([subsets[s]["combined_error"] for s in SUBSETS])), 7),
         "subsets": subsets,
         "best_no_llm_error": best_no_llm,
+        "gate_checks": gate_checks,
         "gate_candidate_single_seed": gate_candidate,
+        "train_meta": load_train_meta(Path(args.ckpt_dir)),
     }
     print(json.dumps(output, ensure_ascii=False))
 

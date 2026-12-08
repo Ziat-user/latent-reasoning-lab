@@ -11,10 +11,14 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 **問い**: 学習で見ていない言い回し（`para`）と組み合わせ（`comp`）の指示に対して、`latent_bridge` は LLM なし対照（`mlp_bow`, `mlp_frozen_lm` のうち良い方）より正確か。
 
 **ゲート条件（すべて検証セットで判定）**
-1. `para` と `comp` の両方で `llm_advantage >= 1.5`（LLM なし対照の最小誤差 / 自分の誤差）。
-2. 上記を **3 seed**（`--seed 1/2/3`）で再現し、3 seed の平均で満たす。かつ、どの seed でも `llm_advantage > 1.0`。
-3. `collapse_detected: false` かつ `text_leakage_detected: false`。
-4. `iid` の誤差が、対照のうち最良のものの 1.5 倍を超えて悪化していない（汎化のために基本性能を捨てていない）。
+1. **主ゲート**: `para` で `llm_advantage >= 1.5`（LLM なし対照の最小誤差 / 自分の誤差）。
+2. **副条件**: `comp` で `llm_advantage >= 1.0`（LLM なし対照に負けない）。
+   - `comp` の指示は学習と同じ言い回しで、5 系統の操作はパラメータ空間でほぼ加算的に組み合わさる。そのため単語袋の `mlp_bow` が構造的に強く（Run 0 で `edit_capture` 0.91）、1.5 倍を要求するとゲートがほぼ達成不能になる。`comp` は「LLM 統合で組み合わせ汎化を壊していない」ことの確認にとどめる（Issue #3 で決定）。
+3. 上記 1・2 を **3 seed**（`--seed 1/2/3`）で再現し、3 seed の平均で満たす。かつ、どの seed でも `para` の `llm_advantage > 1.0`。
+4. `collapse_detected: false` かつ `text_leakage_detected: false`。
+5. `iid` の誤差が、LLM なし対照の最小誤差の 1.5 倍以内（汎化のために基本性能を捨てていない）。
+
+**ゲートの分母は 3 seed の対照で固定する。** `llm_advantage` の分母は registry 中の LLM なし対照の最小誤差である。Run 0 の対照は seed 42 の 1 回だけなので、ゲート判定の前に対照（`mlp_bow`, `mlp_frozen_lm`, `text_bridge`）を seed 1/2/3 で測る（人間が `bash scripts/run_controls.sh <開始番号>` で実行するか、`run_exp.sh` を 1 本ずつ実行する）。共通部品を変えたときも測り直す。
 
 **否定的な結果も成果である。** 対照を正しく強くしたうえで `latent_bridge` が勝てないなら、そう結論して report に書く。勝てる方向に評価や対照を歪めてはならない。
 
@@ -22,7 +26,14 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 - `subsets.<分割>.combined_error` とその `combined_ci95`
 - `edit_capture`（1 に近いほど指示による変化を再現できている。0 以下は「指示を無視した方がまし」）
 - `llm_advantage`（LLM 系モードのみ）
-- `gate_candidate_single_seed`（1 seed での目安。最終判定は上記 2 の 3 seed）
+- `subsets.<分割>.per_op`: 操作ごとの誤差と `edit_capture`。どの操作で負けているかを report に書く
+- `gate_checks`: 1 seed でのゲート条件ごとの判定（`para_advantage` / `comp_not_worse` / `iid_within_ratio` / `healthy`）
+- `gate_candidate_single_seed`（`gate_checks` がすべて true。1 seed での目安で、最終判定は上記 3 の 3 seed）
+- `train_meta`: 学習のエポック数・optimizer ステップ数・時間・最終損失
+
+指標の注意:
+- `edit_capture` の分母 `no_edit_error` は分割ごとに違う。分割をまたいで `edit_capture` を比べない（同じ分割の中で run 同士を比べる）。
+- 複合誤差の重み（位置 + 10×速度 + 0.1×DTW）は Phase 2 から引き継いだもので、感度分析はしていない。DTW は時間ワープを許すので、タイミング系の操作（`surge_*`, `pause_*`）の誤りは位置・速度の誤差で見る。
 
 ---
 
@@ -33,6 +44,7 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 4. **検証と本番を分ける。** 実験ループで見てよいのは検証セット（`eval/val_sets/`）の結果だけ。本番テスト（`eval/heldout/`）はフェーズ終了時に人間が 1 回だけ実行する。
 5. **評価条件を欠かさない。** 評価は全条件（深度、分割など）を含む。生成上限などの制約で正解フォーマットが打ち切られていないかを確認する。
 6. **主張は対照ごとに書く。** 「ベースライン比 X 倍」だけで終わらせず、どの対照に対して何が言えて、何が言えないかを report に書く。
+7. **学習予算はステップ数と損失曲線で比べる。** 時間予算（12 分）は同じでも、Run 0 の optimizer ステップ数は MLP 系が 50,000、LLM 系が 2,250 と 20 倍以上違う。report には `train_meta.global_step` と `checkpoints/<run_id>/meta.json` の `loss_history`（エポックごとの損失）を併記し、LLM 系が収束しきっていないのか、収束して負けているのかを区別する。
 
 ---
 
@@ -58,6 +70,13 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 - 潜在思考ステップ数 `num_latent_steps`（K）と `residual_alpha`
 - 補助損失: 編集後パラメータ（データの `params_edited`）の回帰を補助タスクにする。ただし評価時に使ってはならない。
 
+**崩壊の診断用の設定（`src/config.yaml`。既定値は `no_decay_1d` 以外 Run 0 と同じ）**
+- `bridge.bridge_scale_init`（既定 0.15）: 潜在トークンのスケールの初期値
+- `training.encoder_lr`（既定 null = `lr`）: Perceiver エンコーダだけの学習率
+- `training.ref_only_warmup_epochs`（既定 0）: 最初の N エポックを「参照のみ（無編集の指示 → `no_edit_traj`）」の転写で予熱する
+- `training.variance_reg_weight`（既定 0.005）: 分散正則化の重み。bf16 に丸める前の float 値にかかる
+- `training.no_decay_1d`（既定 true）: スカラーの `bridge_scale` / `step_scale`、Norm の重み、bias を weight decay の対象から外す（全モード共通。Run 0 は false 相当）
+
 ---
 
 ## 5. 異常検知時の強制分岐ルール
@@ -71,8 +90,22 @@ run_id は `p3_NNN_<短い説明>` の形式とする。
 ---
 
 ## 6. 実験プロトコル
+**自律ループ開始前の準備（Issue #3。この順に済ませる）**
+1. **Run 0 の再計測。** Issue #3 の修正（weight decay の対象、使われないエンコーダの削除、特殊トークンの削除、float での正則化）で共通部品が変わったので、Run 0 の値はそのまま比較に使わない。対照を 3 seed で測り（1 章）、`latent_bridge` も seed 1/2/3 で測り直す。
+2. **崩壊の診断。** Run 0 では seed 42 で崩壊し、seed 1 では崩壊しなかった。4 章の診断用の設定を **1 つずつ** 変え（`encoder_lr` → `bridge_scale_init` → `ref_only_warmup_epochs` → `variance_reg_weight`）、3 seed で崩壊の有無と `health_stats` を比べる。どの設定が効くかを report にまとめてから、統合位置や読み出しなどの構造の探索に進む。
+3. **iid の基本性能の確認。** Run 0 の `latent_bridge` の iid 誤差（seed 1 で 0.00221）は、Phase 2 の指示なし転写（0.000494）の 4.5 倍悪い。原因が指示条件付けなのか、9 エポックという学習予算なのかを切り分ける（例: `ref_only_warmup_epochs` をエポック数と同じにすると指示なし転写になり、Phase 2 と比べられる）。iid がゲート条件 5 を満たせないうちは、para / comp の改善を主張しない。
+
+**各実験の手順**
 1. `experiments/registry.jsonl` と直近の `experiments/reports/` を読み、現状のベストと失敗パターンを把握する。
 2. 仮説を `experiments/reports/<run_id>.md` に書く（仮説・変更ファイル・期待される効果）。
 3. `src/` を編集し、`bash scripts/run_exp.sh <run_id>` を実行する。
 4. 結果と考察（採択／棄却、対照との比較、信頼区間）を report に追記する。
 5. 改善した場合は `git add src/ experiments/ && git commit -m "exp(p3): <run_id> - <要点>"`。悪化した場合は `git checkout -- src/` でロールバックする。
+
+---
+
+## 7. 本番テスト（`eval/heldout/`）の運用（人間が実行）
+- 実験ループで検証セットを何十回も見ると、適応的な過学習は検証セットに移るだけで消えない。report には、最終候補を決めるまでに検証セットで評価した run の数を書く。
+- 本番テストは、最終候補（3 seed）と対照（3 seed）が決まったあとに、人間が `scripts/final_test.sh` で 1 回だけ実行する。対照を先に渡す。
+- 本番テストでゲートを満たさなかった場合は、それをフェーズの結論とする。検証セットで調整し直して本番テストをやり直してはならない。
+- 再実行してよいのは、評価・推論の実装バグ（候補の良し悪しと関係のない不具合）が見つかって修正した場合だけ。そのときは `FORCE_RERUN=1 bash scripts/final_test.sh ...` で実行し、前回の結果は消さずに残したうえで、バグの内容と前後の結果を report に書く。`final_test.sh` は、`experiments/heldout_results.jsonl` が既にあれば `FORCE_RERUN=1` なしでは止まる。

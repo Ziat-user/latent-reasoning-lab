@@ -6,7 +6,6 @@
   },
   "permissions": {
     "allow": [
-      "Bash(bash scripts/setup_data.sh)",
       "Bash(bash scripts/run_exp.sh:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
@@ -25,7 +24,12 @@
       "Read(eval/val_sets/**)",
       "Read(eval/heldout/**)",
       "Read(experiments/heldout_results.jsonl)",
+      "Grep(eval/val_sets/**)",
+      "Grep(eval/heldout/**)",
+      "Glob(eval/heldout/**)",
+      "Grep(experiments/heldout_results.jsonl)",
       "Bash(bash scripts/final_test.sh:*)",
+      "Bash(bash scripts/setup_data.sh:*)",
       "Bash(python3 -m eval.eval_p3:*)",
       "Bash(chmod:*)",
       "Bash(git push:*)",

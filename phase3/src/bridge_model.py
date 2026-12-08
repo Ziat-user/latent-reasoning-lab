@@ -19,12 +19,13 @@ import torch.nn as nn
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from src.decoder import ContinuousMotionDecoder
-from src.encoder import MotionPerceiverEncoder
+from src.encoder import NUM_FEATS, MotionPerceiverEncoder, build_motion_features
 
 MODES = ("latent_bridge", "text_bridge", "mlp_bow", "mlp_frozen_lm")
 LLM_MODES = ("latent_bridge", "text_bridge")
-SPECIAL_TOKENS = ["<bom>", "<eom>", "<bot>", "<eot>"]
-NUM_FEATS = 17  # MotionPerceiverEncoder._build_features の特徴次元
+# Run 0（p3_000〜p3_004）のチェックポイントは、使われない特殊トークンを語彙に追加して保存されている。
+# 新しい設定では model.special_tokens を空にする。旧チェックポイントの読み込み時は inference.py がこの値を補う。
+LEGACY_SPECIAL_TOKENS = ["<bom>", "<eom>", "<bot>", "<eot>"]
 
 
 class RMSNorm(nn.Module):
@@ -69,29 +70,35 @@ class InstructedBridgeModel(nn.Module):
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.tokenizer.padding_side = "left"
-        self.tokenizer.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
+        special_tokens = list(cfg["model"].get("special_tokens", []))
+        if special_tokens:
+            self.tokenizer.add_special_tokens({"additional_special_tokens": special_tokens})
 
         self.backbone = None
         embed_rms = 1.0
         if self.mode != "mlp_bow":
             self.backbone = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype, trust_remote_code=True)
-            self.backbone.resize_token_embeddings(len(self.tokenizer))
+            if special_tokens:
+                self.backbone.resize_token_embeddings(len(self.tokenizer))
             if self.mode == "mlp_frozen_lm" or cfg["model"].get("freeze_backbone", False):
                 for p in self.backbone.parameters():
                     p.requires_grad = False
             embed_rms = self.backbone.get_input_embeddings().weight.detach().float().pow(2).mean().sqrt().item()
 
-        # 参照モーションのエンコーダ（latent_bridge は Perceiver 全体、MLP 系は特徴抽出だけ使う）
-        self.motion_encoder = MotionPerceiverEncoder(
-            out_dim=hidden_size,
-            num_queries=self.num_latent_queries,
-            enc_dim=int(bcfg.get("encoder_dim", 256)),
-            num_layers=int(bcfg.get("encoder_layers", 2)),
-        )
+        # 参照モーションの Perceiver エンコーダは latent_bridge だけが持つ
+        # （MLP 系は build_motion_features だけを使い、text_bridge は参照モーションを使わない）
+        self.motion_encoder = None
+        if self.mode == "latent_bridge":
+            self.motion_encoder = MotionPerceiverEncoder(
+                out_dim=hidden_size,
+                num_queries=self.num_latent_queries,
+                enc_dim=int(bcfg.get("encoder_dim", 256)),
+                num_layers=int(bcfg.get("encoder_layers", 2)),
+            )
 
         if self.mode in LLM_MODES:
             self.bridge_norm = RMSNorm(hidden_size)
-            self.bridge_scale = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
+            self.bridge_scale = nn.Parameter(torch.tensor(float(bcfg.get("bridge_scale_init", 0.15)), dtype=torch.float32))
             self.step_norm = RMSNorm(hidden_size)
             self.step_scale = nn.Parameter(torch.tensor(embed_rms, dtype=torch.float32))
             self.readout_proj = nn.Sequential(
@@ -133,12 +140,21 @@ class InstructedBridgeModel(nn.Module):
         )
 
     # ------------------------------------------------------------------ helpers
-    def _decode(self, final_h, target_start, target_goal, target_traj, bridge_latents) -> Dict:
+    def train(self, mode: bool = True):
+        super().train(mode)
+        # 凍結した LLM は学習中も eval モードに保つ（dropout などを無効化）
+        if self.backbone is not None and not any(p.requires_grad for p in self.backbone.parameters()):
+            self.backbone.eval()
+        return self
+
+    def _decode(self, final_h, target_start, target_goal, target_traj, bridge_latents, bridge_latents_f32=None) -> Dict:
         ts, tg = target_start.float(), target_goal.float()
+        out = {"bridge_latents": bridge_latents, "bridge_latents_f32": bridge_latents_f32}
         if self.decoder_type == "flow" and target_traj is not None and self.training:
-            flow_loss = self.motion_decoder.flow_matching_loss(final_h, ts, tg, target_traj.float())
-            return {"pred_traj": None, "flow_loss": flow_loss, "bridge_latents": bridge_latents}
-        return {"pred_traj": self.motion_decoder(final_h, ts, tg), "flow_loss": None, "bridge_latents": bridge_latents}
+            out.update(pred_traj=None, flow_loss=self.motion_decoder.flow_matching_loss(final_h, ts, tg, target_traj.float()))
+            return out
+        out.update(pred_traj=self.motion_decoder(final_h, ts, tg), flow_loss=None)
+        return out
 
     @torch.no_grad()
     def _frozen_lm_embed(self, instructions: List[str], device: torch.device) -> torch.Tensor:
@@ -166,7 +182,7 @@ class InstructedBridgeModel(nn.Module):
         device = ref_traj.device
 
         if self.mode in ("mlp_bow", "mlp_frozen_lm"):
-            feats = self.motion_encoder._build_features(ref_traj.float()).flatten(1)  # [B, T*17]
+            feats = build_motion_features(ref_traj.float()).flatten(1)  # [B, T*17]
             ref_h = self.ref_mlp(feats)
             if self.mode == "mlp_bow":
                 ids = self.tokenizer(instructions, add_special_tokens=False).input_ids
@@ -189,9 +205,12 @@ class InstructedBridgeModel(nn.Module):
             inputs_embeds = embed_layer(toks.input_ids)
             attn_mask = toks.attention_mask
             bridge_latents = None
+            bridge_latents_f32 = None
         else:
             raw = self.motion_encoder(ref_traj.float())  # [B, M, D]
-            bridge_latents = (self.bridge_norm(raw) * self.bridge_scale).to(dtype)
+            # 分散正則化は bf16 に丸める前の float 値にかける（丸めで失われる差を正則化が見落とさないように）
+            bridge_latents_f32 = self.bridge_norm(raw) * self.bridge_scale
+            bridge_latents = bridge_latents_f32.to(dtype)
             toks = self.tokenizer(prompts, return_tensors="pt", padding=True).to(device)
             inputs_embeds = torch.cat([embed_layer(toks.input_ids), bridge_latents], dim=1)
             bridge_mask = torch.ones((bsz, self.num_latent_queries), dtype=toks.attention_mask.dtype, device=device)
@@ -225,4 +244,4 @@ class InstructedBridgeModel(nn.Module):
         h_last = thoughts[-1]
         h_mean = torch.stack(thoughts, dim=1).mean(dim=1)
         final_h = h_last + self.readout_proj(torch.cat([span_mean, h_mean, h_last], dim=-1))
-        return self._decode(final_h, target_start, target_goal, target_traj, bridge_latents)
+        return self._decode(final_h, target_start, target_goal, target_traj, bridge_latents, bridge_latents_f32)

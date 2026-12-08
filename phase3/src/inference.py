@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-from src.bridge_model import InstructedBridgeModel
+from src.bridge_model import LEGACY_SPECIAL_TOKENS, InstructedBridgeModel
 
 
 class BridgeRunner:
@@ -17,8 +17,15 @@ class BridgeRunner:
         self.cfg = payload["cfg"]
         self.train_status = payload.get("status", "UNKNOWN")
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        state = payload["model_state_dict"]
+        if "special_tokens" not in self.cfg["model"]:
+            # Run 0（p3_000〜p3_004）の旧チェックポイント: 特殊トークンを追加した語彙で保存されている
+            self.cfg["model"]["special_tokens"] = list(LEGACY_SPECIAL_TOKENS)
+        if self.cfg["bridge"].get("mode") != "latent_bridge":
+            # 旧チェックポイントは使われない Perceiver エンコーダも保存している
+            state = {k: v for k, v in state.items() if not k.startswith("motion_encoder.")}
         self.model = InstructedBridgeModel(self.cfg).to(self.device)
-        self.model.load_state_dict(payload["model_state_dict"], strict=True)
+        self.model.load_state_dict(state, strict=True)
         self.model.eval()
 
     @torch.no_grad()
