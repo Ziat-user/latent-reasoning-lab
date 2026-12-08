@@ -29,9 +29,15 @@ mkdir -p "${DIR}"/{src,data,eval/val_sets,eval/heldout,experiments/reports,scrip
 touch "${DIR}/src/__init__.py" "${DIR}/eval/val_sets/.gitkeep" "${DIR}/eval/heldout/.gitkeep" \
       "${DIR}/experiments/reports/.gitkeep" "${DIR}/experiments/registry.jsonl"
 
+# sed の置換文字列で特別な意味を持つ \ | & をエスケープする
+sed_escape() {
+  printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'
+}
+NAME_ESC="$(sed_escape "${NAME}")"
+
 # プレースホルダ __N__ / __NAME__ / __DIR__ を置換して書き出す
 render() {
-  sed -e "s|__N__|${N}|g" -e "s|__NAME__|${NAME}|g" -e "s|__DIR__|${DIR}|g" > "$1"
+  sed -e "s|__N__|${N}|g" -e "s|__NAME__|${NAME_ESC}|g" -e "s|__DIR__|${DIR}|g" > "$1"
 }
 
 render "${DIR}/README.md" <<'EOF'
@@ -77,6 +83,9 @@ TODO: 何を示せばこのフェーズの問いに答えたことになるか�
 4. **検証と本番を分ける。** 実験ループで見てよいのは検証セット（`eval/val_sets/`）の結果だけ。本番テスト（`eval/heldout/`）はフェーズ終了時に人間が 1 回だけ実行する。
 5. **評価条件を欠かさない。** 評価は全条件（深度、分割など）を含む。生成上限などの制約で正解フォーマットが打ち切られていないかを確認する。
 6. **主張は対照ごとに書く。** 「ベースライン比 X 倍」だけで終わらせず、どの対照に対して何が言えて、何が言えないかを report に書く。
+7. **対照も複数 seed で測る。** 比較の分母になる対照を単一 seed で固定しない。対照の測定 seed 数と提案手法の seed 数をそろえる。
+8. **学習予算はステップ数と損失曲線でも比べる。** 時間予算が同じでも optimizer ステップ数が大きく違うことがある。report に両方を書く。
+9. **本番テストは 1 回だけ。** 本番で失敗したらそれを結論とする。再実行は評価・推論の実装バグを直した場合だけで、前回の結果を残して理由を書く。
 
 ---
 
@@ -107,7 +116,11 @@ for f in .claude/settings.json CLAUDE.md .gemini/settings.json; do
   if [ -n "${PREV}" ] && [ -f "${PREV}/${f}" ]; then
     mkdir -p "$(dirname "${DIR}/${f}")"
     cp "${PREV}/${f}" "${DIR}/${f}"
-    echo "[new_phase] ${f} copied from ${PREV}/"
+    # 前フェーズの評価モジュール名（eval.eval_pM）を新しいフェーズの名前に置き換える
+    PREV_N="${PREV#phase}"
+    sed -i -e "s/eval\.eval_p${PREV_N}\b/eval.eval_p${N}/g" -e "s/eval_p${PREV_N}\.py/eval_p${N}.py/g" "${DIR}/${f}"
+    echo "[new_phase] ${f} copied from ${PREV}/ (eval_p${PREV_N} -> eval_p${N})"
+    echo "  CHECK: review ${DIR}/${f} for other phase-specific allow/deny entries"
   fi
 done
 

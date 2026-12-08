@@ -12,6 +12,20 @@ if [ $# -lt 1 ]; then
 fi
 
 OUT=experiments/heldout_results.jsonl
+# 本番テストは 1 回だけ。既に結果ファイルがあれば空でも止める（再実行の条件は AGENT_RULES.md 7 章）。
+if [ -e "${OUT}" ] && [ "${FORCE_RERUN:-0}" != "1" ]; then
+  echo "[p3 final_test] ${OUT} already exists: heldout has been run before." >&2
+  echo "  Re-running is allowed only under the rules in AGENT_RULES.md section 7." >&2
+  echo "  If that applies, re-run with FORCE_RERUN=1 and record the reason in the report." >&2
+  exit 1
+fi
+# 途中失敗で半端に追記されないよう、全チェックポイントの存在を先に確認する
+for RUN_ID in "$@"; do
+  if [ ! -f "checkpoints/${RUN_ID}/checkpoint.pt" ]; then
+    echo "[p3 final_test] checkpoint not found: checkpoints/${RUN_ID}/checkpoint.pt" >&2
+    exit 1
+  fi
+done
 for RUN_ID in "$@"; do
   echo "=== [p3 final_test] ${RUN_ID} ===" >&2
   RES=$(python3 -m eval.eval_p3 --run_id "${RUN_ID}" --ckpt_dir "checkpoints/${RUN_ID}" --split heldout --max_samples 200)

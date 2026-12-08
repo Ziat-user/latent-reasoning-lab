@@ -9,7 +9,7 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -40,16 +40,52 @@ def compute_trajectory_loss(pred, target, w_pos, w_vel, w_acc) -> torch.Tensor:
     return w_pos * pos_loss + w_vel * vel_loss + w_acc * acc_loss
 
 
-def batch_tensors(batch: List[Dict], device: torch.device):
+def batch_tensors(batch: List[Dict], device: torch.device, ref_only_phrases: Optional[List[str]] = None):
+    """ref_only_phrases を渡すと「参照のみの転写」で予熱するバッチにする:
+    指示を学習データ中の無編集の言い回しに置き換え、正解を no_edit_traj にする。"""
     t = lambda k: torch.tensor([x[k] for x in batch], dtype=torch.float32, device=device)  # noqa: E731
+    if ref_only_phrases:
+        instructions = [random.choice(ref_only_phrases) for _ in batch]
+        target = t("no_edit_traj")
+    else:
+        instructions = [x["instruction"] for x in batch]
+        target = t("target_traj")
     return (
         t("ref_traj"),
-        [x["instruction"] for x in batch],
+        instructions,
         [x["nuance_caption"] for x in batch],
         t("target_start"),
         t("target_goal"),
-        t("target_traj"),
+        target,
     )
+
+
+def build_param_groups(model: torch.nn.Module, tcfg: Dict) -> List[Dict]:
+    """学習率と weight decay の対象を分けたパラメータグループ。
+    - backbone.*       : backbone_lr
+    - motion_encoder.* : encoder_lr（未指定なら lr）
+    - その他           : lr
+    no_decay_1d が true なら、1 次元以下のパラメータ（スカラーの bridge_scale / step_scale、Norm の重み、bias）は減衰しない。"""
+    lr = float(tcfg["lr"])
+    encoder_lr = tcfg.get("encoder_lr")
+    lrs = {
+        "backbone": float(tcfg["backbone_lr"]),
+        "encoder": lr if encoder_lr is None else float(encoder_lr),
+        "other": lr,
+    }
+    wd = float(tcfg["weight_decay"])
+    no_decay_1d = bool(tcfg.get("no_decay_1d", True))
+    buckets: Dict[tuple, List[torch.nn.Parameter]] = {}
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        part = "backbone" if n.startswith("backbone.") else "encoder" if n.startswith("motion_encoder.") else "other"
+        decay = not (no_decay_1d and p.ndim <= 1)
+        buckets.setdefault((part, decay), []).append(p)
+    return [
+        {"params": ps, "lr": lrs[part], "weight_decay": wd if decay else 0.0, "name": f"{part}/{'decay' if decay else 'no_decay'}"}
+        for (part, decay), ps in sorted(buckets.items())
+    ]
 
 
 def main():
@@ -83,12 +119,16 @@ def main():
     model = InstructedBridgeModel(cfg).to(device)
     data = load_jsonl(cfg["data"]["train_path"], int(cfg["data"]["max_train_samples"]))
 
-    backbone_params = [p for n, p in model.named_parameters() if n.startswith("backbone.") and p.requires_grad]
-    other_params = [p for n, p in model.named_parameters() if not n.startswith("backbone.") and p.requires_grad]
-    groups = [{"params": other_params, "lr": float(tcfg["lr"])}]
-    if backbone_params:
-        groups.append({"params": backbone_params, "lr": float(tcfg["backbone_lr"])})
-    optimizer = AdamW(groups, weight_decay=float(tcfg["weight_decay"]))
+    groups = build_param_groups(model, tcfg)
+    for g in groups:
+        print(f"[p3-train] param group {g['name']}: n={sum(p.numel() for p in g['params'])} lr={g['lr']:.1e} wd={g['weight_decay']}")
+    optimizer = AdamW(groups)
+
+    # 参照のみの転写で予熱するエポック数（0 なら無効）。指示は学習データ中の無編集の言い回しから選ぶ
+    ref_only_epochs = int(tcfg.get("ref_only_warmup_epochs", 0))
+    ref_only_phrases = sorted({x["instruction"] for x in data if len(x.get("ops", [])) == 0})
+    if ref_only_epochs > 0 and not ref_only_phrases:
+        raise ValueError("ref_only_warmup_epochs > 0 だが、学習データに無編集（ops が空）の言い回しがない")
 
     bsz = int(tcfg["batch_size"])
     epochs = int(tcfg["epochs"])
@@ -108,16 +148,22 @@ def main():
     model.train()
     status = "SUCCESS"
     global_step = 0
+    # 学習予算の比較用: エポックごとの平均損失（タスク損失と正則化項を分けて記録）
+    loss_history: List[Dict] = []
 
     for epoch in range(epochs):
         random.shuffle(data)
+        ep_task, ep_reg, ep_n = 0.0, 0.0, 0
+        warm = epoch < ref_only_epochs
         pbar = tqdm(range(per_epoch), desc=f"Epoch {epoch+1}/{epochs}", mininterval=5.0)
         for b in pbar:
             if time.time() - start_time > max_seconds:
                 print(f"[p3-train] Time limit ({tcfg['max_minutes']} min) reached.")
                 status = "TIMEOUT_SAVED"
                 break
-            ref, instr, caps, ts, tg, tt = batch_tensors(data[b * bsz : (b + 1) * bsz], device)
+            ref, instr, caps, ts, tg, tt = batch_tensors(
+                data[b * bsz : (b + 1) * bsz], device, ref_only_phrases if warm else None
+            )
             optimizer.zero_grad()
             out = model(ref, instr, caps, ts, tg, target_traj=tt)
             if out["flow_loss"] is not None:
@@ -127,10 +173,12 @@ def main():
                     out["pred_traj"], tt,
                     float(tcfg["pos_loss_weight"]), float(tcfg["vel_loss_weight"]), float(tcfg["acc_loss_weight"]),
                 )
+            task_loss = loss.detach()
+            reg_loss = torch.zeros((), device=device)
 
             var_w = float(tcfg.get("variance_reg_weight", 0.0))
-            if var_w > 0.0 and out["bridge_latents"] is not None:
-                bl = out["bridge_latents"].float()
+            if var_w > 0.0 and out["bridge_latents_f32"] is not None:
+                bl = out["bridge_latents_f32"].float()
                 B, M, _ = bl.shape
                 u = F.normalize(bl, p=2, dim=-1)
                 if B > 1:
@@ -140,6 +188,7 @@ def main():
                 else:
                     cos_pen = torch.tensor(0.0, device=device)
                 floor_pen = F.relu(0.08 - torch.sqrt(bl.var(dim=0, unbiased=False) + 1e-6)).mean()
+                reg_loss = (var_w * (cos_pen + floor_pen)).detach()
                 loss = loss + var_w * (cos_pen + floor_pen)
 
             if torch.isnan(loss) or torch.isinf(loss):
@@ -151,8 +200,22 @@ def main():
             optimizer.step()
             scheduler.step()
             global_step += 1
+            ep_task += float(task_loss)
+            ep_reg += float(reg_loss)
+            ep_n += 1
             if global_step % int(tcfg["log_interval"]) == 0:
                 pbar.set_postfix({"loss": f"{loss.item():.5f}", "lr": f"{scheduler.get_last_lr()[0]:.1e}"})
+        if ep_n > 0:
+            rec = {
+                "epoch": epoch + 1,
+                "steps": global_step,
+                "task_loss": round(ep_task / ep_n, 7),
+                "reg_loss": round(ep_reg / ep_n, 7),
+                "ref_only_warmup": warm,
+            }
+            if model.mode == "latent_bridge" and getattr(model, "bridge_scale", None) is not None:
+                rec["bridge_scale"] = round(float(model.bridge_scale.detach()), 5)
+            loss_history.append(rec)
         if status != "SUCCESS":
             break
 
@@ -169,6 +232,7 @@ def main():
                 "epochs": epochs,
                 "elapsed_sec": round(time.time() - start_time, 1),
                 "global_step": global_step,
+                "loss_history": loss_history,
             },
             f,
             indent=2,

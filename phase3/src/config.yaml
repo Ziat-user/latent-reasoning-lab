@@ -3,6 +3,7 @@ model:
   base_model: "Qwen/Qwen2.5-0.5B"
   dtype: "bfloat16"
   freeze_backbone: false      # LLM 系モードで true にすると LLM 本体を凍結（mlp_frozen_lm は常に凍結）
+  special_tokens: []          # 語彙に追加する特殊トークン（Phase 3 では使わない。Run 0 の旧チェックポイントは 4 個追加済み）
 
 bridge:
   mode: "latent_bridge"       # "latent_bridge" | "text_bridge" | "mlp_bow" | "mlp_frozen_lm"
@@ -12,6 +13,7 @@ bridge:
   encoder_layers: 2
   num_latent_steps: 4         # LLM 内部での連続思考ステップ数 K（LLM 系モード共通）
   residual_alpha: 0.7
+  bridge_scale_init: 0.15     # latent_bridge の潜在トークンのスケール初期値（崩壊の診断軸）
   decoder_type: "mlp"         # "mlp" | "conv1d" | "flow"
   flow_steps: 8
   mlp_hidden_dim: 1024        # MLP 系モードの隠れ次元
@@ -24,12 +26,15 @@ training:
   batch_size: 16
   lr: 3.0e-4
   backbone_lr: 5.0e-5
+  encoder_lr: null            # latent_bridge の Perceiver エンコーダの学習率（null なら lr と同じ。崩壊の診断軸）
   weight_decay: 0.01
+  no_decay_1d: true           # 1 次元以下のパラメータ（bridge_scale などのスカラー、Norm の重み、bias）は減衰しない
   max_grad_norm: 1.0
   pos_loss_weight: 1.0
   vel_loss_weight: 5.0
   acc_loss_weight: 2.0
-  variance_reg_weight: 0.005  # latent_bridge の Collapse 防止
+  variance_reg_weight: 0.005  # latent_bridge の Collapse 防止（bf16 に丸める前の float 値にかける）
+  ref_only_warmup_epochs: 0   # 最初の N エポックを「参照のみ（無編集の指示 → no_edit_traj）」の転写で予熱する（崩壊の診断軸）
   log_interval: 25
 
 data:
