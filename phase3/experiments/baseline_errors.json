@@ -1,0 +1,40 @@
+{
+  "created_at": "2026-12-09T07:45:47.190462+00:00",
+  "per_mode_mean": {
+    "mlp_bow": {
+      "run_ids": [
+        "p3_005_mlp_bow_s1",
+        "p3_006_mlp_bow_s2",
+        "p3_007_mlp_bow_s3"
+      ],
+      "seeds": [
+        1,
+        2,
+        3
+      ],
+      "iid": 0.0001614,
+      "para": 0.0043519,
+      "comp": 0.0009428
+    },
+    "mlp_frozen_lm": {
+      "run_ids": [
+        "p3_008_mlp_frozen_lm_s1",
+        "p3_009_mlp_frozen_lm_s2",
+        "p3_010_mlp_frozen_lm_s3"
+      ],
+      "seeds": [
+        1,
+        2,
+        3
+      ],
+      "iid": 0.0002093,
+      "para": 0.0028131,
+      "comp": 0.0015169
+    }
+  },
+  "best_no_llm_error": {
+    "iid": 0.0001614,
+    "para": 0.0028131,
+    "comp": 0.0009428
+  }
+}
