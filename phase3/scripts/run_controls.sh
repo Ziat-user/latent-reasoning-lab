@@ -2,7 +2,7 @@
 # 対照（mlp_bow / mlp_frozen_lm / text_bridge）を 3 seed で計測し、
 # LLM なし対照 2 種（各 3 seed）の平均から experiments/baseline_errors.json を固定する。
 #   共通部品（デコーダ、運動学特徴、損失、学習ループ）を変えたら、これで対照を測り直す。
-#   学習予算は Run 0 と同じ（MLP 系 200 エポック、LLM 系 9 エポック）。
+#   学習予算は scripts/check_budget.py の固定値（MLP 系 200 エポック、LLM 系 36 エポック、上限 45 分）。
 # Usage: bash scripts/run_controls.sh <開始番号> [mlp_epochs] [llm_epochs]
 #   例: bash scripts/run_controls.sh 5   -> p3_005_mlp_bow_s1 ... p3_013_text_bridge_s3
 set -uo pipefail
@@ -14,7 +14,7 @@ if ! [[ "${1:-}" =~ ^[0-9]+$ ]]; then
 fi
 NUM=$((10#$1))
 MLP_EPOCHS="${2:-200}"
-LLM_EPOCHS="${3:-9}"
+LLM_EPOCHS="${3:-36}"
 
 FAILED=()
 NO_LLM_IDS=()

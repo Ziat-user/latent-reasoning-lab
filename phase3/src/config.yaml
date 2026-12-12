@@ -21,8 +21,8 @@ bridge:
 
 training:
   seed: 42
-  max_minutes: 12.0           # RTX 5080 での 1 実験の学習時間上限（分）
-  epochs: 9                   # LLM 系はこの値で 12 分以内にコサイン減衰を完走する想定
+  max_minutes: 45.0           # RTX 5080 での 1 実験の学習時間上限（分）。人間が決める固定値（scripts/check_budget.py で検査）
+  epochs: 36                  # LLM 系の固定値（36 エポック ≒ 40 分。PR #7 の上限実験 p3_026）。MLP 系は --epochs 200
   batch_size: 16
   lr: 3.0e-4
   backbone_lr: 5.0e-5
