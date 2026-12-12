@@ -11,6 +11,8 @@ fi
 RUN_ID="$1"
 shift || true
 
+python3 scripts/check_budget.py "$@"
+
 echo "=== [p3 run_exp] Starting ${RUN_ID} ==="
 python3 -m src.train --run_id "${RUN_ID}" "$@"
 
